@@ -120,9 +120,9 @@ The maximum for every duration is 365 days (31536000 seconds).
 
 ## Running from source
 
-Requirements: Rust 1.100 (pinned in `rust-toolchain.toml`; the container image and CI use the same version;
-edition 2024) and a C
-compiler for the build target, because `ring` (the TLS crypto provider) compiles C and assembly.
+Requirements: Rust 1.100 (pinned in `rust-toolchain.toml`; the container image and CI use the
+same version; edition 2024) and a C compiler for the build target, because `ring` (the TLS crypto
+provider) compiles C and assembly.
 No system `protoc` is needed: `build.rs` uses a vendored one.
 
 ```bash
@@ -203,10 +203,9 @@ and a tracker body of about 0.3 MB, which are also the real sizes), and sampled 
 peak guarantee. In the worst case the service buffers a tracker body of up to 8 MiB and a static
 zip of up to 32 MiB (the fetch caps) at once, plus the parsed tracker JSON and the build step, so
 the theoretical bound is well above the measured figures; `compose.yaml` sets `mem_limit: 128m`,
-which is expected to hold for real data. As a synthetic check only (the fixture tracker body padded
-with whitespace to 8.0 MiB, served from a local fake upstream, 5 s poll), the sampled peak was
-6.4 MiB; this exercises buffering but not parse cost of a genuinely larger document. An oversized
-or hostile upstream could exceed the limit: the container would be OOM-killed and
+which is expected to hold for real data. The memory peak when a fetch reaches the caps has not
+been measured. An oversized or hostile upstream could exceed the limit: the container would be
+OOM-killed and
 `restart: unless-stopped` would restart it, while the store keeps the last good generation.
 Re-measure against live data before tightening the limit.
 

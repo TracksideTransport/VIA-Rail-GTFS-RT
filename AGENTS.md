@@ -18,7 +18,7 @@ The crate is `via-rail-gtfs-rt`: a library (`src/lib.rs`) and a binary (`src/mai
 
 ## Setup
 
-- **Rust** stable (`rust-toolchain.toml`), edition 2024.
+- **Rust** 1.100, pinned in `rust-toolchain.toml` and kept equal to the `Dockerfile` base image and `ci.yml`; edition 2024.
 - `cargo-deny` and `cargo-audit` for the dependency checks (`cargo install --locked cargo-deny cargo-audit`).
 - `actionlint` to check workflow files.
 
