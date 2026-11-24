@@ -93,6 +93,29 @@ mod tests {
     }
 
     #[test]
+    fn dst_fall_back() {
+        // Clocks go back from 02:00 EDT to 01:00 EST on 2026-11-01. Noon that day is EST
+        // (UTC-5), 17:00Z, so noon minus 12h is 05:00Z: 01:00 EDT, an hour after local midnight
+        // (04:00Z). GTFS 00:00:00 is that reference point, and 03:00:00 is three hours later,
+        // 08:00Z, which reads 03:00 EST on the wall clock.
+        let day = date(2026, 11, 1);
+        let zero = gtfs_time_to_timestamp(day, 0, "America/Toronto").unwrap();
+        assert_eq!(zero, utc("2026-11-01T05:00:00Z"));
+        let three = gtfs_time_to_timestamp(day, 10_800, "America/Toronto").unwrap();
+        assert_eq!(three, utc("2026-11-01T08:00:00Z"));
+    }
+
+    #[test]
+    fn out_of_range() {
+        // Noon on the last civil date is past the last representable instant.
+        let err = gtfs_time_to_timestamp(jiff::civil::Date::MAX, 0, "America/Toronto");
+        assert!(matches!(err, Err(TimeError::OutOfRange(_))), "{err:?}");
+        // Noon itself fits, but adding u32::MAX seconds (about 136 years) does not.
+        let err = gtfs_time_to_timestamp(date(9999, 12, 29), u32::MAX, "America/Toronto");
+        assert!(matches!(err, Err(TimeError::OutOfRange(_))), "{err:?}");
+    }
+
+    #[test]
     fn bad_zone() {
         let err = gtfs_time_to_timestamp(date(2026, 11, 24), 0, "Not/AZone");
         assert!(err.is_err());
