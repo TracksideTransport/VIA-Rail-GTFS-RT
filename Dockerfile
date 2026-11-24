@@ -16,8 +16,10 @@
 # gcc and musl-dev, already in the rust:alpine image), and build.rs runs the prebuilt `protoc`
 # from protoc-bin-vendored, so no protobuf package is needed.
 #
-# rust-toolchain.toml is deliberately not copied: it says `stable`, which would make rustup fetch a
-# toolchain at build time. The toolchain is the one the pinned base image ships.
+# The Rust version is pinned to 1.100 here (the image tag) and in rust-toolchain.toml and the CI
+# workflow. Bumping it is a deliberate act: change all three and refresh the digest below.
+# rust-toolchain.toml itself is not copied into the build; the toolchain is the one the pinned base
+# image ships, so rustup never fetches anything at build time.
 
 ARG OCI_VERSION=dev
 ARG OCI_REVISION=unknown

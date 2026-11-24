@@ -19,8 +19,11 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - via-data:/data
-    # Steady-state memory measured at about 5-6 MiB (peak sampled 6.4 MiB at a 5 s poll) on
-    # linux/arm64; 128 MiB leaves a wide margin without letting a fault take the host.
+    # Measured on the real fixtures (static zip ~1 MB, tracker ~0.3 MB): about 5-6 MiB steady state,
+    # sampled peak 6.4 MiB at a 5 s poll (linux/arm64); a synthetic 8 MiB tracker body also peaked at
+    # 6.4 MiB sampled. The fetch caps (8 MiB tracker + 32 MiB static) allow much more in theory, so
+    # 128 MiB is a judgement, not a proven bound. An oversized or hostile upstream is OOM-killed and
+    # restarted; the store keeps the last good generation. Re-measure on live data before tightening.
     mem_limit: 128m
     pids_limit: 64
     # Every variable with its default. Uncomment and edit to override. Durations are whole
