@@ -7,5 +7,6 @@ pub mod build;
 pub mod gtfs_rt;
 pub mod matcher;
 pub mod static_feed;
+pub mod store;
 pub mod timeutil;
 pub mod tracker;
