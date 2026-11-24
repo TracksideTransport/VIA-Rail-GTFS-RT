@@ -17,3 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and Alerts from a tracker snapshot and the static feed, with counters for matched, unmatched,
   stale, and drifting trains. The GTFS-Realtime types are generated at build time from the
   official `gtfs-realtime.proto`, vendored in `proto/`.
+- The service binary: polls VIA Rail's tracker every `VIA_POLL_SECS` and refreshes the static
+  GTFS zip with conditional requests, publishing TripUpdates, VehiclePositions, and Alerts as
+  stored generations served over HTTP. A failed, unparseable, or suspiciously empty poll keeps
+  the previous generation; a new static zip is used only if it parses, has trips, and has not
+  expired. Failures back off up to 5 minutes (tracker) or 1 hour (static). Restarts reuse the
+  stored static feed. SIGTERM and SIGINT shut down cleanly; logs go to stderr (`RUST_LOG`).

@@ -13,10 +13,27 @@ csv = "1.4.0"
 # image has no system zoneinfo.
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
 prost = "0.14.6"
+# HTTP client for the two VIA endpoints. rustls with the `ring` provider (not aws-lc-rs) so a
+# static musl build needs no C toolchain; no http2, gzip, proxy or charset features.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+# Only to build reqwest's TLS config with the ring provider; must stay on reqwest's rustls version.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
-tokio = { version = "1.54.1", features = ["rt", "net"] }
+tokio = { version = "1.54.1", features = [
+    "rt",
+    "rt-multi-thread",
+    "net",
+    "macros",
+    "signal",
+    "sync",
+    "time",
+] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "ansi", "std"] }
 url = "2.5.9"
+# Mozilla roots compiled in, so TLS works in an image without a system CA bundle.
+webpki-roots = "1.0.12"
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
@@ -28,5 +45,5 @@ protoc-bin-vendored = "3.3.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["macros", "rt"] }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "rt"] }
 tower = { version = "0.5.3", features = ["util"] }
