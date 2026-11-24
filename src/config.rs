@@ -160,7 +160,23 @@ fn url(
             "must not contain credentials (user info)",
         ));
     }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ConfigError::new(
+            var,
+            "must not contain a query or fragment",
+        ));
+    }
     Ok(parsed)
+}
+
+/// Renders a URL as `scheme://host[:port]/path` only, dropping user info, query and fragment.
+fn redacted(u: &Url) -> String {
+    let mut out = format!("{}://{}", u.scheme(), u.host_str().unwrap_or(""));
+    if let Some(port) = u.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    out.push_str(u.path());
+    out
 }
 
 impl Config {
@@ -170,7 +186,7 @@ impl Config {
     /// Returns a [`ConfigError`] naming the first variable that is present but empty, malformed
     /// or out of range: durations must be 1 s to 365 days (`VIA_DRIFT_SECS` may be 0;
     /// `VIA_POLL_SECS` must be at least 5), `VIA_KEEP_GENERATIONS` at least 2, URLs `http(s)` with
-    /// a host and no credentials, and `VIA_USER_AGENT` printable ASCII of at most 200 characters.
+    /// a host, no credentials, no query and no fragment, and `VIA_USER_AGENT` printable ASCII of at most 200 characters.
     pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
         let bind_addr = match lookup(get, "VIA_BIND_ADDR")? {
             None => SocketAddr::from(([0, 0, 0, 0], 8080)),
@@ -250,8 +266,8 @@ impl Config {
         Config::from_env(&|k| std::env::var(k).ok())
     }
 
-    /// One-line description for the startup log. Contains no secrets: URLs are validated to have
-    /// no credentials and nothing else sensitive is configurable.
+    /// One-line description for the startup log. URLs are printed as `scheme://host[:port]/path`
+    /// only (no user info, query or fragment), in addition to validation rejecting those parts.
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
@@ -259,8 +275,8 @@ impl Config {
              ready_max_age={}s drift={}s keep_generations={} user_agent={:?}",
             self.bind_addr,
             self.data_dir.display(),
-            self.tracker_url,
-            self.static_url,
+            redacted(&self.tracker_url),
+            redacted(&self.static_url),
             self.poll_interval.as_secs(),
             self.static_interval.as_secs(),
             self.stale_after.as_secs(),
@@ -479,5 +495,35 @@ mod tests {
         let e = err(&[("VIA_BIND_ADDR", "localhost")]);
         assert!(e.contains("VIA_BIND_ADDR"), "{e}");
         assert!(err(&[("VIA_BIND_ADDR", "0.0.0.0:99999")]).contains("VIA_BIND_ADDR"));
+    }
+
+    #[test]
+    fn url_query_and_fragment_rejected_without_echo() {
+        let e = err(&[("VIA_TRACKER_URL", "https://host.test/x?token=abc")]);
+        assert!(e.contains("VIA_TRACKER_URL"), "{e}");
+        assert!(!e.contains("token") && !e.contains("abc"), "{e}");
+        assert!(err(&[("VIA_STATIC_URL", "https://host.test/x?")]).contains("VIA_STATIC_URL"));
+        assert!(err(&[("VIA_STATIC_URL", "https://host.test/x#frag")]).contains("VIA_STATIC_URL"));
+    }
+
+    #[test]
+    fn summary_prints_scheme_host_port_path_only() {
+        let c = Config::from_env(&env(&[(
+            "VIA_TRACKER_URL",
+            "http://host.test:8081/a/b.json",
+        )]))
+        .unwrap();
+        let s = c.summary();
+        assert!(
+            s.contains("tracker_url=http://host.test:8081/a/b.json "),
+            "{s}"
+        );
+        assert!(!s.contains('?') && !s.contains('#'), "{s}");
+        // Belt and braces: even a Config built by hand with a query cannot leak it.
+        let mut c = c;
+        c.static_url = Url::parse("https://u:p@host.test/z?token=abc#f").unwrap();
+        let s = c.summary();
+        assert!(s.contains("static_url=https://host.test/z "), "{s}");
+        assert!(!s.contains("token") && !s.contains("u:p"), "{s}");
     }
 }
