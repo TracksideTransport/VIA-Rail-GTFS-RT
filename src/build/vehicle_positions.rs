@@ -2,15 +2,18 @@
 //!
 //! Invariant: a vehicle is published only for a train with a position, and a speed or bearing
 //! outside its physical range is left unset rather than passed on. The parser has already
-//! range-checked latitude and longitude.
+//! range-checked latitude and longitude. A vehicle's id names the train run
+//! (`{number}-{YYYYMMDD}`, the service date), not just the number, so two live runs of one train
+//! number (train 2 runs for days) stay distinct; its label is the bare train number.
 
 use super::Run;
 use crate::gtfs_rt::{FeedEntity, Position, VehicleDescriptor, VehiclePosition};
 
 /// The VehiclePosition entity for `run`, or `None` if the train has no position.
 ///
-/// Speed is converted from km/h to m/s and left unset if negative or not finite; bearing is left
-/// unset unless it is a finite angle in `[0, 360)`.
+/// The vehicle id is `{number}-{YYYYMMDD}` (the service date) and the label is the train
+/// number. Speed is converted from km/h to m/s and left unset if negative or not finite; bearing
+/// is left unset unless it is a finite angle in `[0, 360)`.
 pub(super) fn entity(run: &Run<'_>) -> Option<FeedEntity> {
     let position = run.train.position.as_ref()?;
     let speed = position
@@ -26,7 +29,7 @@ pub(super) fn entity(run: &Run<'_>) -> Option<FeedEntity> {
         vehicle: Some(VehiclePosition {
             trip: Some(run.trip_descriptor()),
             vehicle: Some(VehicleDescriptor {
-                id: Some(run.train.number.clone()),
+                id: Some(format!("{}-{}", run.train.number, run.start_date)),
                 label: Some(run.train.number.clone()),
                 ..VehicleDescriptor::default()
             }),
@@ -69,6 +72,40 @@ mod tests {
     }
 
     #[test]
+    fn vp_two_runs_of_one_number_have_distinct_ids() {
+        // Train 2 (the Canadian) runs for days, so two runs can be live at once.
+        let trip = trip();
+        let mut older = positioned(Some(72.0), None);
+        older.number = "2".to_owned();
+        older.service_date = jiff::civil::date(2026, 11, 20);
+        let mut newer = older.clone();
+        newer.service_date = jiff::civil::date(2026, 11, 23);
+        let vehicles: Vec<_> = [&older, &newer]
+            .into_iter()
+            .map(|train| {
+                let entity = entity(&run(train, &trip, ts(POLL))).unwrap();
+                let descriptor = entity.vehicle.unwrap().vehicle.unwrap();
+                (entity.id, descriptor.id, descriptor.label)
+            })
+            .collect();
+        assert_eq!(
+            vehicles,
+            [
+                (
+                    "vp-T1-20261120".to_owned(),
+                    Some("2-20261120".to_owned()),
+                    Some("2".to_owned())
+                ),
+                (
+                    "vp-T1-20261123".to_owned(),
+                    Some("2-20261123".to_owned()),
+                    Some("2".to_owned())
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn vp_omitted_without_position() {
         assert_eq!(vehicle(&train("1", Vec::new())), None);
     }
@@ -84,7 +121,7 @@ mod tests {
     fn vp_fields() {
         let vp = vehicle(&positioned(Some(36.0), Some(270.5))).unwrap();
         let descriptor = vp.vehicle.unwrap();
-        assert_eq!(descriptor.id.as_deref(), Some("1"));
+        assert_eq!(descriptor.id.as_deref(), Some("1-20261124"));
         assert_eq!(descriptor.label.as_deref(), Some("1"));
         let trip = vp.trip.unwrap();
         assert_eq!(trip.trip_id.as_deref(), Some("T1"));

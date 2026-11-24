@@ -112,7 +112,7 @@ tooling are ported from the Amtrak repo.
 2. Keep candidates whose service is active on `instance` (`calendar.txt` plus
    `calendar_dates.txt`).
 3. If more than one remains, pick the trip whose first scheduled departure matches the tracker's
-   first `scheduled` time (in the stop's zone). If still ambiguous, skip the train and log.
+   first `scheduled` time (in the agency's zone). If still ambiguous, skip the train and log.
 4. No candidates (for example 97, 98): skip the train and log at info, with a counter.
 
 ### TripUpdates
@@ -131,8 +131,9 @@ tooling are ported from the Amtrak repo.
 
 ### VehiclePositions
 
-Only when `lat`/`lng` are present. `vehicle.id` and label are the train number. `speed` is km/h in
-the tracker and m/s in GTFS-RT. `direction` becomes `bearing`. `timestamp` is the train's `poll`
+Only when `lat`/`lng` are present. `vehicle.label` is the train number and `vehicle.id` is
+`{number}-{YYYYMMDD}` (the service date), so two live runs of one train number stay distinct.
+`speed` is km/h in the tracker and m/s in GTFS-RT. `direction` becomes `bearing`. `timestamp` is the train's `poll`
 time. Current stop and status are left unset in v1.
 
 ### Alerts

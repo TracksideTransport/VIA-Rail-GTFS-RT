@@ -212,6 +212,59 @@ fn fixture_bundle_decodes_and_counts() {
 }
 
 #[test]
+fn fixture_two_live_runs_of_train_2_have_distinct_vehicle_ids() {
+    let feed = feed();
+    let snap = parse_tracker(TRACKER).unwrap();
+    let now = latest_poll(&snap);
+    // Train 2 has two positioned runs: service days 11-20 (polled 17:08:55Z) and 11-23 (polled
+    // 16:42:22Z, 1599 s before `now`). A 30-minute limit keeps both fresh.
+    let runs: Vec<_> = snap
+        .trains
+        .iter()
+        .filter(|t| t.number == "2")
+        .map(|t| (t.service_date, t.poll, t.position.is_some()))
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            (
+                date(2026, 11, 20),
+                Some("2026-11-24T17:08:55Z".parse().unwrap()),
+                true
+            ),
+            (
+                date(2026, 11, 23),
+                Some("2026-11-24T16:42:22Z".parse().unwrap()),
+                true
+            ),
+        ]
+    );
+    let p = BuildParams {
+        stale_after: SignedDuration::from_mins(30),
+        ..params(now)
+    };
+    let (bundle, counters) = build_bundle(&feed, &snap, &p);
+    assert_eq!((counters.stale, counters.matched), (0, 62));
+
+    let vp = FeedMessage::decode(bundle.vehicle_positions.as_slice()).unwrap();
+    // Every positioned train is fresh and matched now.
+    assert_eq!(vp.entity.len(), 23);
+    let descriptors: Vec<_> = vp
+        .entity
+        .iter()
+        .map(|e| e.vehicle.as_ref().unwrap().vehicle.as_ref().unwrap())
+        .collect();
+    let ids: HashSet<_> = descriptors.iter().map(|d| d.id.as_deref()).collect();
+    assert_eq!(ids.len(), descriptors.len(), "vehicle ids are unique");
+    let train_2: Vec<_> = descriptors
+        .iter()
+        .filter(|d| d.label.as_deref() == Some("2"))
+        .map(|d| d.id.as_deref())
+        .collect();
+    assert_eq!(train_2, [Some("2-20261120"), Some("2-20261123")]);
+}
+
+#[test]
 fn fixture_eleven_minutes_later_every_polled_train_is_stale() {
     let feed = feed();
     let snap = parse_tracker(TRACKER).unwrap();
