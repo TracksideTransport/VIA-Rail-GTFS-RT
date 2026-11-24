@@ -17,6 +17,15 @@
 //! `current` intact. `current` is a pointer file rather than a symlink so it works on every
 //! filesystem.
 //!
+//! "Complete" means all four files exist; files are fsynced before the rename, so a generation
+//! that appears is whole. On reopen a valid pointer wins even if a newer complete generation
+//! exists (an orphan from a crash between rename and pointer write); the orphan is left for
+//! pruning, never served as current.
+//!
+//! Concurrency: one process owns a store directory (no cross-process locking). `promote_lock`
+//! serialises promotions and is held across I/O so the pointer moves in promotion order;
+//! `current()` only reads an in-memory `RwLock` and never touches `promote_lock` or the disk.
+//!
 //! The file reads are blocking `std::fs`; async callers should use `spawn_blocking`.
 
 use std::fmt;
@@ -199,6 +208,9 @@ impl Store {
     }
 
     /// Writes a complete new generation, makes it current, and prunes old ones.
+    ///
+    /// Promotions are serialised by a separate lock held across the I/O, so the pointer moves in
+    /// promotion order; [`Store::current`] never waits on it.
     ///
     /// `now` supplies the id's timestamp; a per-process counter keeps ids unique when two
     /// promotions share a `now`. Pruning never fails the promotion and never removes the current
@@ -649,5 +661,123 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(ids.len(), 40);
+    }
+
+    #[test]
+    fn valid_pointer_wins_over_newer_orphan() {
+        let d = tempfile::tempdir().unwrap();
+        let a = {
+            let s = open(d.path(), 5);
+            s.promote(b"a", &bundle(1), at(1_000)).unwrap()
+        };
+        // A newer complete generation whose pointer update never happened.
+        let b = format_id(9_000, 0);
+        let b_dir = d.path().join("generations").join(&b.0);
+        fs::create_dir_all(&b_dir).unwrap();
+        for k in FileKind::ALL {
+            fs::write(b_dir.join(k.file_name()), b"orphan").unwrap();
+        }
+        let pointer_before = fs::read(d.path().join("current")).unwrap();
+        let s = open(d.path(), 5);
+        assert_eq!(s.current().unwrap().id, a);
+        assert_ne!(s.current().unwrap().id, b);
+        assert_eq!(fs::read(d.path().join("current")).unwrap(), pointer_before);
+        // The orphan is still readable by id, but not current.
+        assert_eq!(s.read(&b, FileKind::Alerts).unwrap(), b"orphan");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_promote_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tempfile::tempdir().unwrap();
+        let s = open(d.path(), 5);
+        let a = s.promote(b"a", &bundle(1), at(1_000)).unwrap();
+        let before = read_all(&s, &a);
+        let pointer_before = fs::read(d.path().join("current")).unwrap();
+
+        let gens = d.path().join("generations");
+        let set_mode = |mode| fs::set_permissions(&gens, fs::Permissions::from_mode(mode)).unwrap();
+        set_mode(0o555);
+        // As root the mode is not enforced; skip then.
+        if fs::write(gens.join("probe"), b"x").is_ok() {
+            set_mode(0o755);
+            return;
+        }
+        let failed = s.promote(b"b", &bundle(2), at(2_000));
+        set_mode(0o755);
+
+        assert!(matches!(failed, Err(StoreError::Io { .. })), "{failed:?}");
+        assert_eq!(s.current().unwrap().id, a);
+        assert_eq!(fs::read(d.path().join("current")).unwrap(), pointer_before);
+        assert_eq!(read_all(&s, &a), before);
+        assert_eq!(fs::read_dir(&gens).unwrap().count(), 1);
+
+        let c = s.promote(b"c", &bundle(3), at(3_000)).unwrap();
+        assert_eq!(s.current().unwrap().id, c);
+        assert_eq!(s.read(&c, FileKind::StaticZip).unwrap(), b"c");
+    }
+
+    #[test]
+    fn concurrent_promote_and_read_with_pruning() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let d = tempfile::tempdir().unwrap();
+        let s = open(d.path(), 2);
+        let done = AtomicBool::new(false);
+        let promoted = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..3_u8)
+                .map(|t| {
+                    let (s, promoted) = (&s, &promoted);
+                    scope.spawn(move || {
+                        for i in 0..15_u8 {
+                            let id = s.promote(&[t, i], &bundle(t), at(42)).unwrap();
+                            promoted.lock().unwrap().push(id);
+                        }
+                    })
+                })
+                .collect();
+            for _ in 0..3 {
+                let (s, done) = (&s, &done);
+                scope.spawn(move || {
+                    let mut last: Option<GenerationId> = None;
+                    while !done.load(Ordering::Acquire) {
+                        let Some(cur) = s.current() else { continue };
+                        if let Some(prev) = &last {
+                            // Padded ids: string order is creation order.
+                            assert!(cur.id.0 >= prev.0, "current regressed");
+                        }
+                        for k in FileKind::ALL {
+                            match s.read(&cur.id, k) {
+                                Ok(_) | Err(StoreError::NotFound(_)) => {}
+                                Err(e) => panic!("unexpected read error: {e}"),
+                            }
+                        }
+                        last = Some(cur.id);
+                    }
+                });
+            }
+            for w in writers {
+                w.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+        });
+        let newest = promoted
+            .lock()
+            .unwrap()
+            .iter()
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .cloned();
+        let newest = newest.unwrap();
+        assert_eq!(s.current().unwrap().id, newest);
+        let pointer = fs::read_to_string(d.path().join("current")).unwrap();
+        assert_eq!(pointer, newest.0);
+        assert_eq!(
+            fs::read_dir(d.path().join("generations")).unwrap().count(),
+            2
+        );
+        assert_eq!(fs::read_dir(d.path().join(".tmp")).unwrap().count(), 0);
     }
 }
