@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -204,9 +205,13 @@ fn file_response(
 
 async fn generation_file(
     State(st): State<AppState>,
-    Path((id, file)): Path<(String, String)>,
+    params: Result<Path<(String, String)>, PathRejection>,
     headers: HeaderMap,
 ) -> Response {
+    // Undecodable parameters (bad UTF-8 or percent escapes) get the same 404 as unknown ones.
+    let Ok(Path((id, file))) = params else {
+        return not_found();
+    };
     let Some(kind) = parse_kind(&file) else {
         return not_found();
     };
@@ -254,9 +259,12 @@ where
 
 async fn current_file(
     State(st): State<AppState>,
-    Path(file): Path<String>,
+    params: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
 ) -> Response {
+    let Ok(Path(file)) = params else {
+        return not_found();
+    };
     let Some(kind) = parse_kind(&file) else {
         return not_found();
     };

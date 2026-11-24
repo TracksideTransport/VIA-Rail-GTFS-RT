@@ -197,40 +197,70 @@ async fn large_file_intact() {
     assert_eq!(body(r).await, big);
 }
 
+const NOT_FOUND_BODY: &[u8] = b"not found\n";
+
+/// Asserts the exact constant 404 every unresolvable request gets.
+async fn assert_plain_404(r: Response<Body>, what: &str) {
+    assert_eq!(r.status(), StatusCode::NOT_FOUND, "{what}");
+    assert_eq!(
+        header(&r, "content-type"),
+        "text/plain; charset=utf-8",
+        "{what}"
+    );
+    assert!(r.headers().get("x-generation-id").is_none(), "{what}");
+    assert_eq!(body(r).await, NOT_FOUND_BODY, "{what}");
+}
+
 #[tokio::test]
 async fn unknown_generation_404() {
     let (_d, store) = setup(3);
-    store.promote(b"zip", &bundle(1), at(1000)).unwrap();
+    let id = store.promote(b"zip", &bundle(1), at(1000)).unwrap();
     let app = app(&store, 1000);
     let r = get(&app, "/v1/generations/0000000000000000001-000001/alerts.pb").await;
-    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_plain_404(r, "unknown generation").await;
+    // Positive control: the same route serves a real generation.
+    let r = get(&app, &format!("/v1/generations/{id}/alerts.pb")).await;
+    assert_eq!(r.status(), StatusCode::OK);
 }
 
 #[tokio::test]
 async fn traversal_id_404() {
     let (_d, store) = setup(3);
-    store.promote(b"zip", &bundle(1), at(1000)).unwrap();
+    let id = store.promote(b"zip", &bundle(1), at(1000)).unwrap();
     let app = app(&store, 1000);
     for uri in [
         "/v1/generations/../alerts.pb",
         "/v1/generations/%2e%2e/alerts.pb",
         "/v1/generations/a%2Fb/alerts.pb",
         "/v1/generations//alerts.pb",
-        "/v1/generations/..%2f..%2fetc/passwd",
+        "/v1/generations/..%2f..%2fetc/alerts.pb",
         "/v1/generations/%00/alerts.pb",
     ] {
-        let r = get(&app, uri).await;
-        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{uri}");
-        let text = String::from_utf8(body(r).await).unwrap();
-        assert!(
-            !text.contains("etc") && !text.contains(".."),
-            "{uri}: {text}"
-        );
-        assert!(
-            !text.contains("a/b") && !text.contains("a%2F"),
-            "{uri}: {text}"
-        );
+        assert_plain_404(get(&app, uri).await, uri).await;
     }
+    let r = get(&app, &format!("/v1/generations/{id}/alerts.pb")).await;
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn undecodable_path_params_404() {
+    let (_d, store) = setup(3);
+    let id = store.promote(b"zip", &bundle(1), at(1000)).unwrap();
+    let app = app(&store, 1000);
+    for bad in ["%ff", "%c0%af", "%", "%zz", "%00"] {
+        for uri in [
+            format!("/v1/generations/{bad}/alerts.pb"),
+            format!("/v1/generations/{id}/{bad}"),
+            format!("/v1/current/{bad}"),
+        ] {
+            assert_plain_404(get(&app, &uri).await, &uri).await;
+        }
+    }
+    // Positive controls: the same routes answer 200 for valid parameters.
+    let r = get(&app, &format!("/v1/generations/{id}/alerts.pb")).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = get(&app, "/v1/current/alerts.pb").await;
+    assert_eq!(r.status(), StatusCode::OK);
 }
 
 #[tokio::test]
