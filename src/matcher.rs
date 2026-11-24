@@ -1,7 +1,9 @@
 //! Matching tracker trains to static trips, and tracker stops to a trip's stop times.
 //!
 //! Invariant: a train is matched to a trip only when exactly one candidate is defensible; every
-//! other case is reported as an outcome to skip and count, never guessed. Stops are aligned in
+//! other case is reported as an outcome to skip and count, never guessed. When several trips run
+//! on the service day, all of them are measured at the same tracker stop, and one that cannot be
+//! measured there makes the train ambiguous rather than being left out. Stops are aligned in
 //! route order with a cursor that only moves forward, so a trip that calls at the same stop twice
 //! gets each visit in turn, and a tracker stop that cannot be placed is counted, never assigned to
 //! some other call.
@@ -32,11 +34,17 @@ pub enum MatchOutcome<'a> {
 /// Matches `train` to a static trip.
 ///
 /// Candidates are the trips whose `trip_short_name` is the train number, kept if their service
-/// runs on the train's service date. If several remain, each is compared with the tracker at the
-/// first tracker stop that has a scheduled time and that the candidate calls at with a timed
-/// stop time. A candidate within [`FIRST_STOP_TOLERANCE`] is consistent; the single consistent
-/// candidate with the smallest difference wins. A tie, or no consistent candidate, is
-/// [`MatchOutcome::Ambiguous`].
+/// runs on the train's service date. If several remain, they are all compared at one reference
+/// stop: the first tracker stop that has a scheduled time and whose code resolves through
+/// `stops.stop_code`. The tracker's departure there is compared with the static departure, or,
+/// if the tracker gives only an arrival, its arrival with the static arrival. A candidate that
+/// calls at the reference stop more than once is measured by its closest visit.
+///
+/// A candidate within [`FIRST_STOP_TOLERANCE`] (inclusive) is consistent, and the one consistent
+/// candidate with the strictly smallest difference wins. The result is
+/// [`MatchOutcome::Ambiguous`] if there is no reference stop, if any candidate has no timed call
+/// there (it cannot be ruled out), if no candidate is consistent, or if the smallest difference
+/// is tied.
 #[must_use]
 pub fn match_train<'a>(feed: &'a StaticFeed, train: &Train) -> MatchOutcome<'a> {
     let candidates = feed.trips_by_short_name(&train.number);
@@ -54,18 +62,45 @@ pub fn match_train<'a>(feed: &'a StaticFeed, train: &Train) -> MatchOutcome<'a> 
     }
 }
 
-/// Picks the one candidate whose schedule is strictly closest to the tracker's, within the
-/// tolerance.
+/// The one tracker stop every candidate is compared at.
+struct Reference<'f> {
+    /// The static `stop_id` the tracker stop's code resolves to.
+    stop_id: &'f str,
+    /// The tracker's scheduled time there.
+    time: Timestamp,
+    /// Whether `time` is a departure (otherwise an arrival).
+    is_departure: bool,
+}
+
+/// The first tracker stop that has a scheduled time and whose code resolves to a static stop.
+fn reference_stop<'f>(feed: &'f StaticFeed, train: &Train) -> Option<Reference<'f>> {
+    train.stops.iter().find_map(|stop| {
+        let (time, is_departure) = tracker_scheduled(stop)?;
+        let stop_id = feed.stop_id_for_code(&stop.code)?;
+        Some(Reference {
+            stop_id,
+            time,
+            is_departure,
+        })
+    })
+}
+
+/// Picks the one candidate whose schedule at the reference stop is strictly closest to the
+/// tracker's, within the tolerance. If any candidate cannot be compared there, none is picked.
 fn closest_to_schedule<'a>(
     feed: &StaticFeed,
     train: &Train,
     candidates: &[&'a Trip],
 ) -> MatchOutcome<'a> {
+    let Some(reference) = reference_stop(feed, train) else {
+        return MatchOutcome::Ambiguous;
+    };
     let mut best: Option<(&'a Trip, SignedDuration)> = None;
     let mut tied = false;
     for &trip in candidates {
-        let Some(difference) = schedule_difference(feed, trip, train) else {
-            continue;
+        let Some(difference) = schedule_difference(feed, trip, train, &reference) else {
+            // An uncomparable candidate cannot be ruled out.
+            return MatchOutcome::Ambiguous;
         };
         if difference > FIRST_STOP_TOLERANCE {
             continue;
@@ -85,21 +120,23 @@ fn closest_to_schedule<'a>(
     }
 }
 
-/// The absolute difference between the tracker's and `trip`'s schedule at the first tracker stop
-/// where both have a time, or `None` if there is no such stop.
-fn schedule_difference(feed: &StaticFeed, trip: &Trip, train: &Train) -> Option<SignedDuration> {
-    train.stops.iter().find_map(|stop| {
-        let (tracker_time, is_departure) = tracker_scheduled(stop)?;
-        let stop_id = feed.stop_id_for_code(&stop.code)?;
-        let secs = trip
-            .stop_times
-            .iter()
-            .filter(|st| st.stop_id == stop_id)
-            .find_map(|st| static_secs(st, is_departure))?;
-        let zone = feed.stop_timezone(stop_id)?;
-        let static_time = gtfs_time_to_timestamp(train.service_date, secs, zone).ok()?;
-        Some(tracker_time.duration_since(static_time).abs())
-    })
+/// The absolute difference between the tracker's time at the reference stop and `trip`'s, taking
+/// the closest visit if the trip calls there more than once. `None` if the trip has no timed call
+/// there (or its time cannot be placed in the stop's zone).
+fn schedule_difference(
+    feed: &StaticFeed,
+    trip: &Trip,
+    train: &Train,
+    reference: &Reference<'_>,
+) -> Option<SignedDuration> {
+    let zone = feed.stop_timezone(reference.stop_id)?;
+    trip.stop_times
+        .iter()
+        .filter(|st| st.stop_id == reference.stop_id)
+        .filter_map(|st| static_secs(st, reference.is_departure))
+        .filter_map(|secs| gtfs_time_to_timestamp(train.service_date, secs, zone).ok())
+        .map(|static_time| reference.time.duration_since(static_time).abs())
+        .min()
 }
 
 /// The tracker's scheduled time at `stop`, and whether it is a departure.
@@ -179,10 +216,13 @@ mod tests {
     use crate::tracker::StopEvent;
 
     // T1 and T2 are identical; T3 and T4 differ only in their first departure; T5's service never
-    // runs; T6 calls at A, B, then A again.
+    // runs; T6 calls at A, B, then A again; T7 has an untimed call at C. The later groups each
+    // serve one matching test below and are described there.
     const TRIPS: &str = "route_id,service_id,trip_id,trip_short_name\n\
         R1,S1,T1,10\nR1,S1,T2,10\nR1,S1,T3,30\nR1,S1,T4,30\nR1,S2,T5,40\nR1,S1,T6,50\n\
-        R1,S1,T7,60\n";
+        R1,S1,T7,60\nR1,S1,T21Y,21\nR1,S1,T21X,21\nR1,S1,T22Y,22\nR1,S1,T22Z,22\n\
+        R1,S1,T70N,70\nR1,S1,T70F,70\nR1,S1,T71F,71\nR1,S1,T71N,71\nR1,S1,T80A,80\nR1,S1,T80B,80\n\
+        R1,S1,T90A,90\nR1,S1,T90B,90\nR1,S1,T55A,55\nR1,S1,T55B,55\n";
     const STOP_TIMES: &str = "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
         T1,08:00:00,08:00:00,A,1\nT1,09:00:00,09:00:00,B,2\n\
         T2,08:00:00,08:00:00,A,1\nT2,09:00:00,09:00:00,B,2\n\
@@ -190,7 +230,19 @@ mod tests {
         T4,09:00:00,09:00:00,A,1\nT4,10:00:00,10:00:00,B,2\n\
         T5,08:00:00,08:00:00,A,1\n\
         T6,08:00:00,08:00:00,A,1\nT6,09:00:00,09:00:00,B,2\nT6,10:00:00,10:00:00,A,3\n\
-        T7,08:00:00,08:00:00,A,1\nT7,,,C,2\nT7,10:00:00,10:00:00,B,3\n";
+        T7,08:00:00,08:00:00,A,1\nT7,,,C,2\nT7,10:00:00,10:00:00,B,3\n\
+        T21Y,14:17:00,14:17:00,A,1\nT21Y,15:00:00,15:00:00,B,2\n\
+        T21X,15:00:00,15:00:00,B,1\nT21X,15:30:00,15:30:00,C,2\n\
+        T22Y,14:17:00,14:17:00,A,1\nT22Y,15:01:00,15:01:00,B,2\n\
+        T22Z,14:20:00,14:20:00,A,1\nT22Z,15:00:00,15:00:00,B,2\n\
+        T70N,10:01:00,10:01:00,A,1\nT70F,10:03:00,10:03:00,A,1\n\
+        T71F,10:03:00,10:03:00,A,1\nT71N,10:01:00,10:01:00,A,1\n\
+        T80A,08:00:00,08:00:00,A,1\nT80A,09:00:00,09:00:00,B,2\n\
+        T80B,,,A,1\nT80B,09:00:00,09:00:00,B,2\n\
+        T90A,08:00:00,08:20:00,A,1\nT90A,09:00:00,09:00:00,B,2\n\
+        T90B,08:20:00,08:40:00,A,1\nT90B,09:20:00,09:20:00,B,2\n\
+        T55A,08:00:00,08:00:00,A,1\nT55A,09:00:00,09:00:00,B,2\nT55A,10:00:00,10:00:00,A,3\n\
+        T55B,10:03:00,10:03:00,A,1\nT55B,11:00:00,11:00:00,B,2\n";
     const STOPS: &str = "stop_id,stop_code,stop_name,stop_timezone\n\
         A,AAA,Alpha,America/Toronto\nB,BBB,Beta,America/Toronto\nC,CCC,Gamma,America/Toronto\n";
     const CALENDAR: &str = "service_id,start_date,end_date,monday,tuesday,wednesday,thursday,friday,saturday,sunday\n\
@@ -319,10 +371,10 @@ mod tests {
     }
 
     #[test]
-    fn comparison_uses_the_first_comparable_stop() {
+    fn reference_is_the_first_resolvable_scheduled_stop() {
         let feed = feed();
-        // The origin has no scheduled time and an unknown code comes next, so B decides: T3 is
-        // due there at 08:00, T4 at 10:00.
+        // The origin has no scheduled time and an unknown code comes next, so B is the reference
+        // stop: T3 is due there at 08:00, T4 at 10:00.
         let t = train(
             "30",
             vec![
@@ -332,6 +384,102 @@ mod tests {
             ],
         );
         assert_eq!(trip_id(match_train(&feed, &t)), "T4");
+    }
+
+    /// The tracker's origin O (AAA) at 14:17:02, then P (BBB) at 15:00:00.
+    fn origin_then_p(number: &str) -> Train {
+        train(
+            number,
+            vec![
+                stop("AAA", Some("2026-06-01T14:17:02-04:00")),
+                stop("BBB", Some("2026-06-01T15:00:00-04:00")),
+            ],
+        )
+    }
+
+    #[test]
+    fn short_variant_not_calling_at_the_reference_stop_is_ambiguous() {
+        let feed = feed();
+        // T21Y serves O at 14:17:00 (2 s off). T21X is a short variant that starts at P at
+        // 15:00:00: measured at P it would be 0 s off and win, but it has no call at O, the one
+        // reference stop, so it cannot be ruled out and the train is not guessed.
+        assert_eq!(
+            match_train(&feed, &origin_then_p("21")),
+            MatchOutcome::Ambiguous
+        );
+    }
+
+    #[test]
+    fn candidates_are_all_compared_at_the_reference_stop() {
+        let feed = feed();
+        // Both serve O: T22Y at 14:17:00 (2 s off), T22Z at 14:20:00 (2 min 58 s off). At P,
+        // T22Z would be exact and T22Y a minute off; O decides.
+        assert_eq!(trip_id(match_train(&feed, &origin_then_p("22"))), "T22Y");
+    }
+
+    #[test]
+    fn closest_of_several_within_tolerance_wins_in_either_order() {
+        let feed = feed();
+        // 1 min and 3 min off a tracker 10:00: both are within tolerance, the 1-minute one wins
+        // whether it is listed first (70) or last (71).
+        for (number, order, expected) in [
+            ("70", ["T70N", "T70F"], "T70N"),
+            ("71", ["T71F", "T71N"], "T71N"),
+        ] {
+            let listed: Vec<&str> = feed
+                .trips_by_short_name(number)
+                .iter()
+                .map(|t| t.trip_id.as_str())
+                .collect();
+            assert_eq!(listed, order, "candidate order");
+            let t = train(number, vec![stop("AAA", Some("2026-06-01T10:00:00-04:00"))]);
+            assert_eq!(trip_id(match_train(&feed, &t)), expected);
+        }
+    }
+
+    #[test]
+    fn untimed_call_at_the_reference_stop_is_ambiguous() {
+        let feed = feed();
+        // T80A is exactly on time at A; T80B calls at A untimed, so it cannot be compared there.
+        let t = train("80", vec![stop("AAA", Some("2026-06-01T08:00:00-04:00"))]);
+        assert_eq!(match_train(&feed, &t), MatchOutcome::Ambiguous);
+    }
+
+    #[test]
+    fn arrival_only_stop_compares_with_the_static_arrival() {
+        let feed = feed();
+        // At A, T90A arrives 08:00 and leaves 08:20; T90B arrives 08:20 and leaves 08:40.
+        let arrival = TrackerStop {
+            departure: None,
+            ..stop("AAA", Some("2026-06-01T08:00:00-04:00"))
+        };
+        assert_eq!(arrival.departure, None);
+        let t = train("90", vec![arrival]);
+        assert_eq!(trip_id(match_train(&feed, &t)), "T90A");
+        // A tracker departure at 08:40 is compared with the static departures instead.
+        let t = train("90", vec![stop("AAA", Some("2026-06-01T08:40:00-04:00"))]);
+        assert_eq!(trip_id(match_train(&feed, &t)), "T90B");
+    }
+
+    #[test]
+    fn repeated_reference_stop_uses_the_closest_visit() {
+        let feed = feed();
+        // T55A calls at A at 08:00 and again at 10:00; T55B at 10:03. A tracker reference of
+        // 10:00:30 at A is 30 s from T55A's second visit and 2 min 30 s from T55B.
+        let t = train("55", vec![stop("AAA", Some("2026-06-01T10:00:30-04:00"))]);
+        assert_eq!(trip_id(match_train(&feed, &t)), "T55A");
+    }
+
+    #[test]
+    fn tolerance_boundary_is_inclusive() {
+        let feed = feed();
+        // T4 leaves A at 09:00, T3 at 07:00.
+        let t = train("30", vec![stop("AAA", Some("2026-06-01T09:05:00-04:00"))]);
+        assert_eq!(trip_id(match_train(&feed, &t)), "T4");
+        let t = train("30", vec![stop("AAA", Some("2026-06-01T06:55:00-04:00"))]);
+        assert_eq!(trip_id(match_train(&feed, &t)), "T3");
+        let t = train("30", vec![stop("AAA", Some("2026-06-01T09:05:01-04:00"))]);
+        assert_eq!(match_train(&feed, &t), MatchOutcome::Ambiguous);
     }
 
     #[test]

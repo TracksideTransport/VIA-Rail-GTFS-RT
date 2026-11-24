@@ -51,7 +51,7 @@ fn all_live_fixture_trains_match_or_are_counted() {
 }
 
 #[test]
-fn train_26_disambiguated_by_first_departure() {
+fn train_26_disambiguated_by_calendar() {
     let feed = feed();
     let trains = trains();
     let runs: Vec<&Train> = trains.iter().filter(|t| t.number == "26").collect();
