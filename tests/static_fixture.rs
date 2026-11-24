@@ -18,7 +18,7 @@ fn fixture_loads() {
     assert_eq!(trip.trip_id, "499");
     assert_eq!(
         trip.stop_times.first().unwrap().departure_secs,
-        17 * 3600 + 40 * 60
+        Some(17 * 3600 + 40 * 60)
     );
     assert!(
         trip.stop_times
@@ -79,5 +79,49 @@ fn times_past_24h_parse() {
         .find(|s| s.stop_sequence == 14)
         .unwrap()
         .arrival_secs;
-    assert_eq!(secs, 25 * 3600 + 38 * 60);
+    assert_eq!(secs, Some(25 * 3600 + 38 * 60));
+}
+
+#[test]
+fn untimed_flag_stops_are_kept() {
+    let feed = load();
+    for (name, trip_id, rows) in [
+        ("690", "278", 50),
+        ("691", "279", 50),
+        ("693", "525", 71),
+        ("692", "526", 71),
+    ] {
+        let trips = feed.trips_by_short_name(name);
+        let trip = trips.iter().find(|t| t.trip_id == trip_id).unwrap();
+        assert_eq!(trip.stop_times.len(), rows, "trip {trip_id}");
+        assert_eq!(
+            trip.stop_times
+                .iter()
+                .filter(|s| s.arrival_secs.is_none())
+                .count(),
+            16,
+            "trip {trip_id}"
+        );
+    }
+    let trip = &feed.trips_by_short_name("690")[0];
+    for (seq, stop_id) in [
+        (12, "383"),
+        (14, "237"),
+        (16, "235"),
+        (18, "318"),
+        (19, "356"),
+        (20, "461"),
+    ] {
+        let st = trip
+            .stop_times
+            .iter()
+            .find(|s| s.stop_sequence == seq)
+            .unwrap();
+        assert_eq!(st.stop_id, stop_id, "sequence {seq}");
+        assert_eq!(
+            (st.arrival_secs, st.departure_secs),
+            (None, None),
+            "sequence {seq}"
+        );
+    }
 }

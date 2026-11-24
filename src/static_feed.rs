@@ -7,6 +7,10 @@
 //! `stops.stop_code`, never `stop_id`. Feed content never causes a panic: every malformed value
 //! is a [`StaticError`] naming the file and line.
 //!
+//! Untimed stops (rows with neither an arrival nor a departure time, such as flag stops) stay in
+//! `Trip::stop_times` with `None` times, so every stop of a trip can be matched by code; a trip
+//! with no timed stop at all is still a valid trip.
+//!
 //! `shapes.txt` and the other files this service does not use are never extracted.
 
 use std::collections::HashMap;
@@ -113,10 +117,12 @@ pub struct StopTime {
     pub stop_id: String,
     /// Position of the call within the trip.
     pub stop_sequence: u32,
-    /// Arrival, in seconds since "noon minus 12 hours" on the service day.
-    pub arrival_secs: u32,
-    /// Departure, in seconds since "noon minus 12 hours" on the service day.
-    pub departure_secs: u32,
+    /// Arrival, in seconds since "noon minus 12 hours" on the service day; `None` for an untimed
+    /// stop (for example a flag stop).
+    pub arrival_secs: Option<u32>,
+    /// Departure, in seconds since "noon minus 12 hours" on the service day; `None` for an
+    /// untimed stop.
+    pub departure_secs: Option<u32>,
 }
 
 /// A scheduled trip.
@@ -130,8 +136,9 @@ pub struct Trip {
     pub service_id: String,
     /// GTFS `trip_short_name`: the train number the tracker reports.
     pub short_name: String,
-    /// The trip's timed calls, sorted by `stop_sequence`. Rows with neither an arrival nor a
-    /// departure time (untimed intermediate stops) are not included.
+    /// Every stop of the trip, sorted by `stop_sequence`. Untimed stops (no arrival and no
+    /// departure in the feed) are kept with `None` times so a tracker stop can still be matched
+    /// to them; a row with only one time uses it for both.
     pub stop_times: Vec<StopTime>,
 }
 
@@ -151,7 +158,7 @@ pub struct StaticFeed {
     by_short_name: HashMap<String, Range<usize>>,
     calendar: HashMap<String, CalendarRow>,
     /// `true` adds the service on that date, `false` removes it.
-    exceptions: HashMap<(String, Date), bool>,
+    exceptions: HashMap<String, HashMap<Date, bool>>,
     stop_by_code: HashMap<String, String>,
     stop_zone: HashMap<String, String>,
     end_date: Date,
@@ -163,7 +170,8 @@ impl StaticFeed {
     /// `trips.txt`, `stop_times.txt`, `stops.txt` and `calendar.txt` are required;
     /// `calendar_dates.txt` and `feed_info.txt` are optional. The feed's end date is
     /// `feed_end_date` from `feed_info.txt`, or the latest `end_date` in `calendar.txt` if that is
-    /// absent.
+    /// absent. Every `stop_times.txt` row of a known trip is kept, untimed rows with `None`
+    /// times.
     ///
     /// # Errors
     ///
@@ -253,7 +261,7 @@ impl StaticFeed {
     /// only in `calendar_dates.txt` runs exactly on its added dates.
     #[must_use]
     pub fn service_active(&self, service_id: &str, date: Date) -> bool {
-        if let Some(&added) = self.exceptions.get(&(service_id.to_owned(), date)) {
+        if let Some(&added) = self.exceptions.get(service_id).and_then(|m| m.get(&date)) {
             return added;
         }
         self.calendar.get(service_id).is_some_and(|row| {
@@ -484,11 +492,10 @@ fn attach_stop_times(trips: &mut [Trip], csv: &[u8]) -> Result<(), StaticError> 
                 .map_err(|_| format!("invalid stop_sequence {:?}", row.req(2)))?;
             let arrival = row.opt(0).map(parse_time).transpose()?;
             let departure = row.opt(1).map(parse_time).transpose()?;
-            // GTFS allows one of the two to be omitted; a stop with neither is untimed.
+            // GTFS allows one of the two to be omitted; with neither the stop is untimed.
             let (arrival_secs, departure_secs) = match (arrival, departure) {
-                (Some(a), Some(d)) => (a, d),
-                (Some(t), None) | (None, Some(t)) => (t, t),
-                (None, None) => return Ok(()),
+                (None, t) | (t, None) => (t, t),
+                (a, d) => (a, d),
             };
             if let Some(trip) = index.get(row.req(0)).and_then(|&i| trips.get_mut(i)) {
                 trip.stop_times.push(StopTime {
@@ -569,8 +576,8 @@ fn parse_calendar(csv: &[u8]) -> Result<HashMap<String, CalendarRow>, StaticErro
     Ok(calendar)
 }
 
-fn parse_calendar_dates(csv: &[u8]) -> Result<HashMap<(String, Date), bool>, StaticError> {
-    let mut exceptions = HashMap::new();
+fn parse_calendar_dates(csv: &[u8]) -> Result<HashMap<String, HashMap<Date, bool>>, StaticError> {
+    let mut exceptions: HashMap<String, HashMap<Date, bool>> = HashMap::new();
     read_table(
         "calendar_dates.txt",
         csv,
@@ -582,7 +589,11 @@ fn parse_calendar_dates(csv: &[u8]) -> Result<HashMap<(String, Date), bool>, Sta
                 "2" => false,
                 other => return Err(format!("invalid exception_type {other:?}")),
             };
-            exceptions.insert((row.req(0).to_owned(), parse_date(row.req(1))?), added);
+            let date = parse_date(row.req(1))?;
+            exceptions
+                .entry(row.req(0).to_owned())
+                .or_default()
+                .insert(date, added);
             Ok(())
         },
     )?;
@@ -674,20 +685,26 @@ mod tests {
         assert_eq!(seqs, [1, 2, 3]);
         let last = t1.stop_times.last().unwrap();
         assert_eq!(last.stop_id, "C");
-        assert_eq!(last.arrival_secs, 25 * 3600 + 10 * 60);
-        assert_eq!(t1.stop_times[1].departure_secs, 8 * 3600 + 300);
+        assert_eq!(last.arrival_secs, Some(25 * 3600 + 10 * 60));
+        assert_eq!(t1.stop_times[1].departure_secs, Some(8 * 3600 + 300));
     }
 
     #[test]
-    fn untimed_rows_skipped_and_single_time_fills_both() {
+    fn untimed_rows_kept_and_single_time_fills_both() {
         let stop_times = "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
             T1,07:00:00,,A,1\nT1,,,B,2\nT1,,09:00:00,C,3\n";
         let feed = load(&with("stop_times.txt", stop_times)).unwrap();
         let times = &feed.trips_by_short_name("10")[0].stop_times;
-        assert_eq!(times.len(), 2);
-        assert_eq!(times[0].arrival_secs, 7 * 3600);
-        assert_eq!(times[0].departure_secs, 7 * 3600);
-        assert_eq!(times[1].arrival_secs, 9 * 3600);
+        assert_eq!(times.len(), 3);
+        assert_eq!(times[0].arrival_secs, Some(7 * 3600));
+        assert_eq!(times[0].departure_secs, Some(7 * 3600));
+        assert_eq!(
+            (times[1].stop_id.as_str(), times[1].arrival_secs),
+            ("B", None)
+        );
+        assert_eq!(times[1].departure_secs, None);
+        assert_eq!(times[2].arrival_secs, Some(9 * 3600));
+        assert_eq!(times[2].departure_secs, Some(9 * 3600));
     }
 
     #[test]
