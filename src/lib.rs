@@ -3,5 +3,6 @@
 
 #![forbid(unsafe_code)]
 
+pub mod static_feed;
 pub mod timeutil;
 pub mod tracker;
