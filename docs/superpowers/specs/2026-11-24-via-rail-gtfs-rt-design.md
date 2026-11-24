@@ -52,14 +52,20 @@ converter from those two inputs and VIA's static `viarail.zip`.
 - Be a polite client: one `allData.json` request per cycle, conditional requests for the static
   zip, a generic `User-Agent` with no personal details, exponential backoff on failure.
 - Timezones come from each stop's `tz` / `stop_timezone` (VIA spans seven zones); times in the
-  tracker are RFC 3339 with offsets and are converted to POSIX time.
+  tracker are RFC 3339 with offsets and are converted to POSIX time. The offsets are trusted: in
+  the 2026-11-24 fixture, 0 of 3920 timestamps differ between the stated offset and the
+  wall-clock digits resolved in the stop's zone (western provinces stay on daylight time after
+  July 2026), and trusting the offset does not depend on the bundled tzdb being current.
+  Decided by the project owner in commit `1b4fad1`.
 
 ## Findings from the live data (2026-11-24)
 
 - `allData.json`: 64 trains in a map keyed `"{number} ({MM-DD})"` or bare `"{number}"`. The
   `instance` field gives the full service date and is authoritative; the key is not parsed for
   dates.
-- 40 of 64 trains have null `lat`/`lng` (not yet departed). They get trip updates only.
+- 41 of 64 trains have null `lat`/`lng` and no `poll` (not yet departed). They get trip updates
+  only, and with no `poll` they are treated as fresh at fetch time. Many stops carry the literal
+  `"&mdash;"` as `estimated` (233 of 803 in the fixture); that means no estimate.
 - Each train has `times[]` with `code`, `tz`, `scheduled`, `estimated`, optional `arrival` and
   `departure` objects, `diffMin`, and `platform`. Some stops lack `diff`/`diffMin`.
 - Each train carries its own `alerts[]` with `en`/`fr` header and description. Every train had the
