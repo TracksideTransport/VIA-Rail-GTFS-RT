@@ -7,6 +7,7 @@ description = "Serves live GTFS-Realtime feeds for VIA Rail"
 default-run = "via-rail-gtfs-rt"
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 csv = "1.4.0"
 # The bundled tz database keeps GTFS local-time conversion independent of the host: the container
 # image has no system zoneinfo.
@@ -14,6 +15,7 @@ jiff = { version = "1", features = ["tzdb-bundle-always"] }
 prost = "0.14.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+tokio = { version = "1.54.1", features = ["rt", "net"] }
 url = "2.5.9"
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 
@@ -26,3 +28,5 @@ protoc-bin-vendored = "3.3.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["macros", "rt"] }
+tower = { version = "0.5.3", features = ["util"] }

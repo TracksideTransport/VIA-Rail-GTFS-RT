@@ -6,6 +6,7 @@
 pub mod build;
 pub mod config;
 pub mod gtfs_rt;
+pub mod http;
 pub mod matcher;
 pub mod static_feed;
 pub mod store;
