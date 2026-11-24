@@ -23,3 +23,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the previous generation; a new static zip is used only if it parses, has trips, and has not
   expired. Failures back off up to 5 minutes (tracker) or 1 hour (static). Restarts reuse the
   stored static feed. SIGTERM and SIGINT shut down cleanly; logs go to stderr (`RUST_LOG`).
+- Container image: a multi-stage `Dockerfile` (static musl binary on a pinned distroless
+  non-root base), `compose.yaml`, `scripts/smoke.sh` (runs the image against a local fake
+  upstream), and a full README.

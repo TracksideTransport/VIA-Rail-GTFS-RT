@@ -35,6 +35,9 @@ cargo audit
 actionlint
 ```
 
+To check the container image, build it and run the offline smoke test (it never contacts VIA Rail):
+`docker build -t via-rail-gtfs-rt:dev . && scripts/smoke.sh via-rail-gtfs-rt:dev`.
+
 Tests are offline. A test that calls VIA Rail's endpoints stays `#[ignore]` with a reason; do not un-ignore it to make CI call VIA Rail.
 
 ## Coding conventions

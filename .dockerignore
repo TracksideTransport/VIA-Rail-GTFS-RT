@@ -1,0 +1,24 @@
+# Build context exclusions. The image build needs only Cargo.toml, Cargo.lock, build.rs, proto/
+# and src/. Tests are not run in the image build, so tests/ is excluded too.
+.git
+.github
+.gitignore
+.dockerignore
+Dockerfile
+compose.yaml
+/target
+/out
+/.superpowers
+/.claude
+/.codebase-memory
+/docs
+/tests
+/scripts
+*.md
+.env
+.env.*
+*.env
+.DS_Store
+.idea
+.vscode
+*.swp
