@@ -10,3 +10,5 @@ default-run = "via-rail-gtfs-rt"
 # The bundled tz database keeps GTFS local-time conversion independent of the host: the container
 # image has no system zoneinfo.
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
