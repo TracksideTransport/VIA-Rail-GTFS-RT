@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use jiff::civil::Date;
 use jiff::{SignedDuration, Timestamp};
 use prost::Message as _;
+use tracing::debug;
 use url::Url;
 
 use super::fetch::{FetchError, Fetcher, StaticResponse, Validators};
@@ -73,7 +74,7 @@ pub enum PollOutcome {
     RejectedParse(TrackerError),
     /// The snapshot has no trains although the last published one had many.
     RejectedEmpty {
-        /// Trains in the last published snapshot.
+        /// Trains in the last published snapshot (a lower bound if recovered from the store).
         previous_trains: usize,
     },
     /// The generation could not be written.
@@ -151,7 +152,8 @@ pub struct Engine {
     current_static: RwLock<Option<Arc<StaticState>>>,
     /// Validators of the zip in `current_static`, when it came from the network.
     validators: Mutex<Validators>,
-    /// Trains in the last published snapshot.
+    /// Trains in the last published snapshot, recovered from the store's current generation
+    /// after a restart (as a lower bound from entity counts).
     prev_train_count: Mutex<Option<usize>>,
     /// Held by a running promotion until it returns.
     promotions: Arc<tokio::sync::Mutex<()>>,
@@ -167,6 +169,30 @@ fn signed(d: std::time::Duration, field: &'static str) -> Result<SignedDuration,
 
 fn entity_count(bytes: &[u8]) -> usize {
     FeedMessage::decode(bytes).map_or(0, |m| m.entity.len())
+}
+
+/// A lower bound on the train count of a stored generation: the larger of its TripUpdates and
+/// VehiclePositions entity counts (each entity is one train). Blocking. `None` if either file
+/// cannot be read or decoded, so a damaged generation never raises the guard.
+fn stored_train_lower_bound(store: &Store, id: &GenerationId) -> Option<usize> {
+    let mut bound = 0;
+    for kind in [FileKind::TripUpdates, FileKind::VehiclePositions] {
+        let entities = store
+            .read(id, kind)
+            .ok()
+            .and_then(|bytes| FeedMessage::decode(bytes.as_slice()).ok())
+            .map(|m| m.entity.len());
+        let Some(entities) = entities else {
+            debug!(
+                generation = %id,
+                file = kind.file_name(),
+                "stored feed unreadable; previous train count stays unknown"
+            );
+            return None;
+        };
+        bound = bound.max(entities);
+    }
+    Some(bound)
 }
 
 impl Engine {
@@ -208,6 +234,14 @@ impl Engine {
         *lock(&self.validators) = validators;
     }
 
+    /// The train count [`decide`] compares an empty poll against: that of the last published
+    /// snapshot, recovered from the store's current generation after a restart (as a lower
+    /// bound from entity counts). `None` while unknown.
+    #[must_use]
+    pub fn previous_train_count(&self) -> Option<usize> {
+        *lock(&self.prev_train_count)
+    }
+
     /// The service day in the agency's zone (the default zone before a feed is loaded).
     #[must_use]
     pub fn today(&self, now: Timestamp) -> Date {
@@ -226,6 +260,10 @@ impl Engine {
 
     /// Loads the static zip of the store's current generation, validated against `today`. No
     /// network request is made.
+    ///
+    /// While the previous train count is unknown, it is also recovered from that generation
+    /// (see [`Engine::previous_train_count`]), whether or not its static zip is still usable,
+    /// so the zero-train guard of [`decide`] survives a restart.
     pub async fn load_static_from_store(&self, today: Date) -> StoreLoad {
         let Some(current) = self.store.current() else {
             return StoreLoad::NoGeneration;
@@ -233,20 +271,30 @@ impl Engine {
         let store = Arc::clone(&self.store);
         let id = current.id.clone();
         let loaded = tokio::task::spawn_blocking(move || {
-            let zip = store
+            let seed = stored_train_lower_bound(&store, &id);
+            let state = store
                 .read(&id, FileKind::StaticZip)
-                .map_err(StoreLoad::ReadFailed)?;
-            let feed = StaticFeed::from_zip(&zip, today).map_err(StoreLoad::Rejected)?;
-            Ok(StaticState { feed, zip })
+                .map_err(StoreLoad::ReadFailed)
+                .and_then(|zip| {
+                    StaticFeed::from_zip(&zip, today)
+                        .map(|feed| StaticState { feed, zip })
+                        .map_err(StoreLoad::Rejected)
+                });
+            (seed, state)
         })
         .await;
-        match loaded {
-            Ok(Ok(state)) => {
+        let Ok((seed, state)) = loaded else {
+            return StoreLoad::TaskFailed;
+        };
+        if let Some(seed) = seed {
+            lock(&self.prev_train_count).get_or_insert(seed);
+        }
+        match state {
+            Ok(state) => {
                 self.set_static(state, Validators::default());
                 StoreLoad::Loaded(current.id)
             }
-            Ok(Err(failure)) => failure,
-            Err(_) => StoreLoad::TaskFailed,
+            Err(failure) => failure,
         }
     }
 

@@ -64,7 +64,8 @@ pub enum Decision {
 }
 
 /// Decides whether a parsed poll may be published, given the train count of the last
-/// published snapshot (`None` if nothing was published by this process yet).
+/// published snapshot, recovered from the store's current generation after a restart (as a
+/// lower bound from entity counts); `None` if it is unknown.
 #[must_use]
 pub fn decide(
     prev_count: Option<usize>,

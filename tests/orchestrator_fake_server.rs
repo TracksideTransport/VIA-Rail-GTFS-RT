@@ -24,8 +24,9 @@ use prost::Message;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
+use via_rail_gtfs_rt::build::FeedBundle;
 use via_rail_gtfs_rt::config::Config;
-use via_rail_gtfs_rt::gtfs_rt::FeedMessage;
+use via_rail_gtfs_rt::gtfs_rt::{FeedEntity, FeedHeader, FeedMessage};
 use via_rail_gtfs_rt::orchestrator::{
     Engine, FetchError, PollOutcome, StaticOutcome, StoreLoad, TRACKER_BODY_LIMIT,
 };
@@ -581,12 +582,111 @@ async fn restart_recovers_static_from_store() {
         "used the network"
     );
 
+    // The zero-train guard survives the restart: the stored generation has 25 trip updates
+    // (a lower bound on its train count), so an empty poll is a failed poll.
+    assert_eq!(engine.previous_train_count(), Some(25));
+    set_tracker_mode(&fake, TrackerMode::EmptyObject);
+    let outcome = engine
+        .poll_tracker_once(now() + jiff::SignedDuration::from_secs(15))
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            PollOutcome::RejectedEmpty {
+                previous_trains: 25
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(store.current().unwrap().id.0, id);
+
     // A later cycle (the generation ids of a fresh process restart their counter, so a
     // second promotion at the very same `now` would collide).
+    set_tracker_mode(&fake, TrackerMode::Good);
     let later = now() + jiff::SignedDuration::from_secs(30);
     let next = published_id(&engine.poll_tracker_once(later).await);
     assert_ne!(next, id);
     assert_eq!(store.current().unwrap().id.0, next);
+    assert_eq!(engine.previous_train_count(), Some(64));
+}
+
+fn set_tracker_mode(fake: &Fake, mode: TrackerMode) {
+    *fake.tracker.lock().unwrap() = mode;
+}
+
+/// An encoded `FeedMessage` with `n` bare entities.
+fn feed_with(n: usize) -> Vec<u8> {
+    FeedMessage {
+        header: FeedHeader {
+            gtfs_realtime_version: "2.0".to_owned(),
+            ..FeedHeader::default()
+        },
+        entity: (0..n)
+            .map(|i| FeedEntity {
+                id: format!("e{i}"),
+                ..FeedEntity::default()
+            })
+            .collect(),
+    }
+    .encode_to_vec()
+}
+
+/// A store left behind by an earlier process: one generation with the fixture zip and the
+/// given feeds.
+fn stored_generation(dir: &Path, trip_updates: Vec<u8>, vehicle_positions: Vec<u8>) {
+    let store = Store::open(dir, 20).unwrap();
+    let bundle = FeedBundle {
+        trip_updates,
+        vehicle_positions,
+        alerts: feed_with(0),
+    };
+    store.promote(ZIP, &bundle, now()).unwrap();
+}
+
+#[tokio::test]
+async fn restart_seeds_only_the_lower_bound_from_a_small_generation() {
+    let (fake, addr) = fake_server().await;
+    let dir = TempDir::new().unwrap();
+    // 3 trip updates and 7 vehicle positions: at least 7 trains, below the threshold.
+    stored_generation(dir.path(), feed_with(3), feed_with(7));
+
+    let (store, engine) = engine_for(dir.path(), addr);
+    assert!(matches!(
+        engine.load_static_from_store(TODAY).await,
+        StoreLoad::Loaded(_)
+    ));
+    assert_eq!(engine.previous_train_count(), Some(7));
+
+    // Under 10, so an empty poll is published, as `decide` intends.
+    set_tracker_mode(&fake, TrackerMode::EmptyObject);
+    let later = now() + jiff::SignedDuration::from_secs(30);
+    let outcome = engine.poll_tracker_once(later).await;
+    let PollOutcome::Published(p) = &outcome else {
+        panic!("expected a published generation, got {outcome:?}");
+    };
+    assert_eq!(p.trains, 0);
+    assert_eq!(store.current().unwrap().id, p.id);
+}
+
+#[tokio::test]
+async fn restart_with_garbage_stored_feed_leaves_the_count_unknown() {
+    let (fake, addr) = fake_server().await;
+    let dir = TempDir::new().unwrap();
+    // Not a protobuf message (field 31, wire type 7); the vehicle positions alone would say 15.
+    stored_generation(dir.path(), vec![0xff; 8], feed_with(15));
+
+    let (store, engine) = engine_for(dir.path(), addr);
+    assert!(matches!(
+        engine.load_static_from_store(TODAY).await,
+        StoreLoad::Loaded(_)
+    ));
+    assert_eq!(engine.previous_train_count(), None);
+
+    // The engine still works: a good poll publishes.
+    set_tracker_mode(&fake, TrackerMode::Good);
+    let later = now() + jiff::SignedDuration::from_secs(30);
+    let id = published_id(&engine.poll_tracker_once(later).await);
+    assert_eq!(store.current().unwrap().id.0, id);
 }
 
 #[tokio::test]
