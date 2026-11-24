@@ -1,0 +1,59 @@
+# Dependabot version updates. Security updates are enabled in the repository settings and use the
+# same per-ecosystem options below (labels, grouping) when they open pull requests.
+#
+# - Cargo is checked weekly; GitHub Actions, which change often and rarely matter between
+#   releases, monthly.
+# - Each ecosystem gets at most two version-update pull requests at a time: one for its minor and
+#   patch updates and one for its major updates, each grouped, so a breaking change is reviewed
+#   as a batch instead of one pull request per package. (Dependabot treats a 0.x minor bump as
+#   major.) Security updates are not grouped or limited.
+# - A cooldown keeps a new release out of version updates until it has been out for a while
+#   (Cargo: patch 3 days, minor 7, major 30; GitHub Actions, which Dependabot allows only a single
+#   period for: 7 days), so a release that is pulled or quickly patched upstream never reaches a
+#   pull request. Security updates ignore the cooldown.
+#
+# Options: https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
+
+version: 2
+updates:
+  # The service: Cargo.toml and Cargo.lock.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+      semver-patch-days: 3
+      semver-minor-days: 7
+      semver-major-days: 30
+    groups:
+      cargo-minor-and-patch:
+        applies-to: version-updates
+        update-types:
+          - "minor"
+          - "patch"
+      cargo-major:
+        applies-to: version-updates
+        update-types:
+          - "major"
+
+  # The SHA-pinned actions in .github/workflows. Dependabot keeps the SHA pins and their
+  # version comments.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    groups:
+      actions-minor-and-patch:
+        applies-to: version-updates
+        update-types:
+          - "minor"
+          - "patch"
+      actions-major:
+        applies-to: version-updates
+        update-types:
+          - "major"
