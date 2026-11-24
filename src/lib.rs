@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod build;
+pub mod gtfs_rt;
 pub mod matcher;
 pub mod static_feed;
 pub mod timeutil;

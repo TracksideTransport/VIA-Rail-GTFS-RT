@@ -11,6 +11,14 @@ csv = "1.4.0"
 # The bundled tz database keeps GTFS local-time conversion independent of the host: the container
 # image has no system zoneinfo.
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
+prost = "0.14.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+# build.rs generates the GTFS-Realtime types from proto/gtfs-realtime.proto. The generated code
+# lives in OUT_DIR only, so it is not formatted (no `format` feature).
+prost-build = { version = "0.14.6", default-features = false }
+# Google's protoc binaries, so neither CI nor the image build needs a system protoc.
+protoc-bin-vendored = "3.3.0"
