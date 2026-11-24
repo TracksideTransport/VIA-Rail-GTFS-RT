@@ -56,7 +56,8 @@ converter from those two inputs and VIA's static `viarail.zip`.
   the 2026-11-24 fixture, 0 of 3920 timestamps differ between the stated offset and the
   wall-clock digits resolved in the stop's zone (western provinces stay on daylight time after
   July 2026), and trusting the offset does not depend on the bundled tzdb being current.
-  Decided by the project owner in commit `1b4fad1`.
+  Decided by the project owner in commit `1b4fad1`. Static `stop_times` are in the agency
+  timezone (`agency.txt`, America/Toronto), per the GTFS reference, not in each stop's own zone.
 
 ## Findings from the live data (2026-11-24)
 

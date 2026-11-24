@@ -7,6 +7,10 @@
 //! `stops.stop_code`, never `stop_id`. Feed content never causes a panic: every malformed value
 //! is a [`StaticError`] naming the file and line.
 //!
+//! Stop times count from "noon minus 12 hours" in the agency's time zone (`agency.txt`), as the
+//! GTFS reference defines them, not in a stop's own `stop_timezone`. The feed must name one known
+//! IANA zone for its agency; if `agency.txt` lists several agencies, the first one's zone is used.
+//!
 //! Untimed stops (rows with neither an arrival nor a departure time, such as flag stops) stay in
 //! `Trip::stop_times` with `None` times, so every stop of a trip can be matched by code; a trip
 //! with no timed stop at all is still a valid trip.
@@ -62,6 +66,13 @@ pub enum StaticError {
     },
     /// The feed contains no trips.
     NoTrips,
+    /// `agency.txt` lists no agency.
+    NoAgency,
+    /// The agency's `agency_timezone` is not a known IANA zone.
+    UnknownAgencyTimezone {
+        /// The zone name as given.
+        zone: String,
+    },
     /// The feed states no end date, in `feed_info.txt` or `calendar.txt`.
     NoEndDate,
     /// The feed's end date is before the day it was loaded.
@@ -91,6 +102,13 @@ impl fmt::Display for StaticError {
                 message,
             } => write!(f, "{file} line {line}: {message}"),
             Self::NoTrips => f.write_str("static feed has no trips"),
+            Self::NoAgency => f.write_str("agency.txt lists no agency"),
+            Self::UnknownAgencyTimezone { zone } => {
+                write!(
+                    f,
+                    "agency.txt agency_timezone {zone:?} is not a known time zone"
+                )
+            }
             Self::NoEndDate => f.write_str("static feed states no end date"),
             Self::Expired {
                 feed_end_date,
@@ -161,13 +179,14 @@ pub struct StaticFeed {
     exceptions: HashMap<String, HashMap<Date, bool>>,
     stop_by_code: HashMap<String, String>,
     stop_zone: HashMap<String, String>,
+    agency_zone: String,
     end_date: Date,
 }
 
 impl StaticFeed {
     /// Loads and validates a static GTFS zip.
     ///
-    /// `trips.txt`, `stop_times.txt`, `stops.txt` and `calendar.txt` are required;
+    /// `trips.txt`, `stop_times.txt`, `stops.txt`, `calendar.txt` and `agency.txt` are required;
     /// `calendar_dates.txt` and `feed_info.txt` are optional. The feed's end date is
     /// `feed_end_date` from `feed_info.txt`, or the latest `end_date` in `calendar.txt` if that is
     /// absent. Every `stop_times.txt` row of a known trip is kept, untimed rows with `None`
@@ -176,8 +195,9 @@ impl StaticFeed {
     /// # Errors
     ///
     /// Returns a [`StaticError`] if the bytes are not a zip, a required file or column is
-    /// missing, a file exceeds the extraction limit, a row is malformed, the feed has no trips or
-    /// no end date, or the end date is before `today`.
+    /// missing, a file exceeds the extraction limit, a row is malformed, the feed has no trips,
+    /// no agency, an agency time zone that is not a known IANA zone, or no end date, or the end
+    /// date is before `today`.
     pub fn from_zip(bytes: &[u8], today: Date) -> Result<Self, StaticError> {
         Self::from_zip_with_limit(bytes, today, MAX_FILE_BYTES)
     }
@@ -192,6 +212,7 @@ impl StaticFeed {
         let stops_csv = extract("stops.txt")?.ok_or(StaticError::MissingFile("stops.txt"))?;
         let calendar_csv =
             extract("calendar.txt")?.ok_or(StaticError::MissingFile("calendar.txt"))?;
+        let agency_csv = extract("agency.txt")?.ok_or(StaticError::MissingFile("agency.txt"))?;
         let dates_csv = extract("calendar_dates.txt")?;
         let info_csv = extract("feed_info.txt")?;
 
@@ -202,6 +223,7 @@ impl StaticFeed {
         attach_stop_times(&mut trips, &stop_times_csv)?;
         let (stop_by_code, stop_zone) = parse_stops(&stops_csv)?;
         let calendar = parse_calendar(&calendar_csv)?;
+        let agency_zone = parse_agency_zone(&agency_csv)?;
         let exceptions = match dates_csv {
             Some(csv) => parse_calendar_dates(&csv)?,
             None => HashMap::new(),
@@ -235,6 +257,7 @@ impl StaticFeed {
             exceptions,
             stop_by_code,
             stop_zone,
+            agency_zone,
             end_date,
         })
     }
@@ -281,10 +304,17 @@ impl StaticFeed {
         self.stop_by_code.get(code).map(String::as_str)
     }
 
-    /// The IANA time zone of `stop_id`.
+    /// The IANA time zone of `stop_id`. Stop times are not read in it: see
+    /// [`StaticFeed::agency_timezone`].
     #[must_use]
     pub fn stop_timezone(&self, stop_id: &str) -> Option<&str> {
         self.stop_zone.get(stop_id).map(String::as_str)
+    }
+
+    /// The agency's IANA time zone, the one every stop time counts in. Always a known zone.
+    #[must_use]
+    pub fn agency_timezone(&self) -> &str {
+        &self.agency_zone
     }
 
     /// The last day the feed covers.
@@ -600,6 +630,26 @@ fn parse_calendar_dates(csv: &[u8]) -> Result<HashMap<String, HashMap<Date, bool
     Ok(exceptions)
 }
 
+/// The first agency's `agency_timezone`, checked against the IANA database.
+fn parse_agency_zone(csv: &[u8]) -> Result<String, StaticError> {
+    let mut zone: Option<String> = None;
+    read_table("agency.txt", csv, &["agency_timezone"], &[], |row| {
+        if zone.is_none() {
+            let value = row.req(0);
+            if value.is_empty() {
+                return Err("empty agency_timezone".to_owned());
+            }
+            zone = Some(value.to_owned());
+        }
+        Ok(())
+    })?;
+    let zone = zone.ok_or(StaticError::NoAgency)?;
+    if jiff::tz::TimeZone::get(&zone).is_err() {
+        return Err(StaticError::UnknownAgencyTimezone { zone });
+    }
+    Ok(zone)
+}
+
 fn parse_feed_end(csv: &[u8]) -> Result<Option<Date>, StaticError> {
     let mut end = None;
     read_table("feed_info.txt", csv, &[], &["feed_end_date"], |row| {
@@ -628,6 +678,8 @@ mod tests {
         A,AAA,Alpha,America/Toronto\nB,BBB,Beta,America/Winnipeg\n";
     const CALENDAR: &str = "service_id,start_date,end_date,monday,tuesday,wednesday,thursday,friday,saturday,sunday\n\
         S1,20260101,20261231,1,0,1,0,0,0,0\n";
+    const AGENCY: &str =
+        "agency_name,agency_url,agency_timezone\nVIA Rail,https://example.com,America/Toronto\n";
 
     fn zip_of(files: &[(&str, &str)]) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -646,6 +698,7 @@ mod tests {
             ("stop_times.txt", STOP_TIMES),
             ("stops.txt", STOPS),
             ("calendar.txt", CALENDAR),
+            ("agency.txt", AGENCY),
         ]
     }
 
@@ -767,7 +820,13 @@ mod tests {
 
     #[test]
     fn missing_required_files_rejected() {
-        for name in ["trips.txt", "stop_times.txt", "stops.txt", "calendar.txt"] {
+        for name in [
+            "trips.txt",
+            "stop_times.txt",
+            "stops.txt",
+            "calendar.txt",
+            "agency.txt",
+        ] {
             let files: Vec<_> = base().into_iter().filter(|(n, _)| *n != name).collect();
             let err = load(&files).unwrap_err();
             assert!(
@@ -775,6 +834,79 @@ mod tests {
                 "{name}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn agency_timezone_is_read() {
+        let feed = load(&base()).unwrap();
+        assert_eq!(feed.agency_timezone(), "America/Toronto");
+        let halifax =
+            "agency_name,agency_url,agency_timezone\nA,https://example.com,America/Halifax\n";
+        let feed = load(&with("agency.txt", halifax)).unwrap();
+        assert_eq!(feed.agency_timezone(), "America/Halifax");
+    }
+
+    #[test]
+    fn first_agency_wins() {
+        let two = "agency_id,agency_name,agency_url,agency_timezone\n\
+            A1,One,https://example.com,America/Winnipeg\nA2,Two,https://example.com,America/Toronto\n";
+        let feed = load(&with("agency.txt", two)).unwrap();
+        assert_eq!(feed.agency_timezone(), "America/Winnipeg");
+    }
+
+    #[test]
+    fn unusable_agency_rejected() {
+        let err = load(&with(
+            "agency.txt",
+            "agency_name,agency_url,agency_timezone\n",
+        ))
+        .unwrap_err();
+        assert!(matches!(err, StaticError::NoAgency), "{err}");
+        assert!(err.to_string().contains("agency.txt"), "{err}");
+
+        let err = load(&with(
+            "agency.txt",
+            "agency_name,agency_url\nA,https://example.com\n",
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StaticError::MissingColumn {
+                    file: "agency.txt",
+                    column: "agency_timezone"
+                }
+            ),
+            "{err}"
+        );
+
+        let empty = "agency_name,agency_url,agency_timezone\nA,https://example.com,\n";
+        let err = load(&with("agency.txt", empty)).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                StaticError::Csv {
+                    file: "agency.txt",
+                    line: 2,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert!(err.to_string().contains("agency_timezone"), "{err}");
+
+        let unknown =
+            "agency_name,agency_url,agency_timezone\nA,https://example.com,Mars/Olympus\n";
+        let err = load(&with("agency.txt", unknown)).unwrap_err();
+        assert!(
+            matches!(&err, StaticError::UnknownAgencyTimezone { zone } if zone == "Mars/Olympus"),
+            "{err}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("agency.txt") && message.contains("agency_timezone"),
+            "{message}"
+        );
     }
 
     #[test]

@@ -47,9 +47,12 @@ fn fixture_bundle_decodes_and_counts() {
     // before the latest poll: 2 (service day 11-23) 1599 s and 185 1233 s before it, past the
     // 10-minute limit. They count as stale only. 97 and 98 have no static trip. The unresolved
     // stops are CHRT on 600 and on 604 (no stop_code in the static feed), and Coteau (COTO) on
-    // 26, which its trip 541 does not call at. The drift is counted on 2 (11-20), 1 (11-22),
-    // 693 (11-22) and 693 (11-24), whose stops west of Ontario differ from the static schedule by
-    // whole hours when the static times are read in each stop's zone.
+    // 26, which its trip 541 does not call at. Static stop times count in the agency's zone
+    // (Toronto), and read that way the stops west of Ontario agree with the tracker. One train
+    // drifts for real: 2 (11-20) at Gogama (GOGA), where the tracker schedules 22:02 on 11-23 and
+    // trip 112 has 95:22:00 (23:22). The neighbours agree in both sources (Foleyet 21:42,
+    // Westree 23:59), and 22:02 would cover the 92 km from Foleyet in 20 minutes, so the
+    // tracker's time is the odd one.
     assert_eq!(
         counters,
         Counters {
@@ -59,7 +62,7 @@ fn fixture_bundle_decodes_and_counts() {
             ambiguous: 0,
             unresolved_stops: 3,
             stale: 2,
-            schedule_drift: 4,
+            schedule_drift: 1,
         }
     );
 

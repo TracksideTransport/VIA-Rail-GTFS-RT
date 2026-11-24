@@ -37,8 +37,9 @@ pub enum MatchOutcome<'a> {
 /// runs on the train's service date. If several remain, they are all compared at one reference
 /// stop: the first tracker stop that has a scheduled time and whose code resolves through
 /// `stops.stop_code`. The tracker's departure there is compared with the static departure, or,
-/// if the tracker gives only an arrival, its arrival with the static arrival. A candidate that
-/// calls at the reference stop more than once is measured by its closest visit.
+/// if the tracker gives only an arrival, its arrival with the static arrival. Static times are
+/// read in the agency's time zone, as GTFS defines them, whatever the stop's own zone. A candidate
+/// that calls at the reference stop more than once is measured by its closest visit.
 ///
 /// A candidate within [`FIRST_STOP_TOLERANCE`] (inclusive) is consistent, and the one consistent
 /// candidate with the strictly smallest difference wins. The result is
@@ -121,15 +122,15 @@ fn closest_to_schedule<'a>(
 }
 
 /// The absolute difference between the tracker's time at the reference stop and `trip`'s, taking
-/// the closest visit if the trip calls there more than once. `None` if the trip has no timed call
-/// there (or its time cannot be placed in the stop's zone).
+/// the closest visit if the trip calls there more than once. Static times are read in the
+/// agency's zone. `None` if the trip has no timed call there whose time can be represented.
 fn schedule_difference(
     feed: &StaticFeed,
     trip: &Trip,
     train: &Train,
     reference: &Reference<'_>,
 ) -> Option<SignedDuration> {
-    let zone = feed.stop_timezone(reference.stop_id)?;
+    let zone = feed.agency_timezone();
     trip.stop_times
         .iter()
         .filter(|st| st.stop_id == reference.stop_id)
@@ -222,7 +223,8 @@ mod tests {
         R1,S1,T1,10\nR1,S1,T2,10\nR1,S1,T3,30\nR1,S1,T4,30\nR1,S2,T5,40\nR1,S1,T6,50\n\
         R1,S1,T7,60\nR1,S1,T21Y,21\nR1,S1,T21X,21\nR1,S1,T22Y,22\nR1,S1,T22Z,22\n\
         R1,S1,T70N,70\nR1,S1,T70F,70\nR1,S1,T71F,71\nR1,S1,T71N,71\nR1,S1,T80A,80\nR1,S1,T80B,80\n\
-        R1,S1,T90A,90\nR1,S1,T90B,90\nR1,S1,T55A,55\nR1,S1,T55B,55\n";
+        R1,S1,T90A,90\nR1,S1,T90B,90\nR1,S1,T55A,55\nR1,S1,T55B,55\n\
+        R1,S1,T33A,33\nR1,S1,T33B,33\n";
     const STOP_TIMES: &str = "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
         T1,08:00:00,08:00:00,A,1\nT1,09:00:00,09:00:00,B,2\n\
         T2,08:00:00,08:00:00,A,1\nT2,09:00:00,09:00:00,B,2\n\
@@ -242,11 +244,15 @@ mod tests {
         T90A,08:00:00,08:20:00,A,1\nT90A,09:00:00,09:00:00,B,2\n\
         T90B,08:20:00,08:40:00,A,1\nT90B,09:20:00,09:20:00,B,2\n\
         T55A,08:00:00,08:00:00,A,1\nT55A,09:00:00,09:00:00,B,2\nT55A,10:00:00,10:00:00,A,3\n\
-        T55B,10:03:00,10:03:00,A,1\nT55B,11:00:00,11:00:00,B,2\n";
+        T55B,10:03:00,10:03:00,A,1\nT55B,11:00:00,11:00:00,B,2\n\
+        T33A,15:00:00,15:00:00,V,1\nT33B,12:00:00,12:00:00,V,1\n";
     const STOPS: &str = "stop_id,stop_code,stop_name,stop_timezone\n\
-        A,AAA,Alpha,America/Toronto\nB,BBB,Beta,America/Toronto\nC,CCC,Gamma,America/Toronto\n";
+        A,AAA,Alpha,America/Toronto\nB,BBB,Beta,America/Toronto\nC,CCC,Gamma,America/Toronto\n\
+        V,VVV,Vancouver,America/Vancouver\n";
     const CALENDAR: &str = "service_id,start_date,end_date,monday,tuesday,wednesday,thursday,friday,saturday,sunday\n\
         S1,20260101,20261231,1,1,1,1,1,1,1\nS2,20260101,20261231,0,0,0,0,0,0,0\n";
+    const AGENCY: &str =
+        "agency_name,agency_url,agency_timezone\nRail,https://example.com,America/Toronto\n";
 
     fn feed() -> StaticFeed {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -256,6 +262,7 @@ mod tests {
             ("stop_times.txt", STOP_TIMES),
             ("stops.txt", STOPS),
             ("calendar.txt", CALENDAR),
+            ("agency.txt", AGENCY),
         ] {
             writer.start_file(name, options).unwrap();
             writer.write_all(body.as_bytes()).unwrap();
@@ -468,6 +475,17 @@ mod tests {
         // 10:00:30 at A is 30 s from T55A's second visit and 2 min 30 s from T55B.
         let t = train("55", vec![stop("AAA", Some("2026-06-01T10:00:30-04:00"))]);
         assert_eq!(trip_id(match_train(&feed, &t)), "T55A");
+    }
+
+    #[test]
+    fn static_times_are_read_in_the_agency_zone() {
+        let feed = feed();
+        // Stop V is in Vancouver, but stop times count from noon minus 12h in the agency's zone
+        // (Toronto). The tracker leaves V at 12:00 PDT, 19:00Z. T33A's 15:00:00 is 15:00 EDT,
+        // 19:00Z: exact. T33B's 12:00:00 is 16:00Z, three hours off; read in the stop's own zone
+        // it would instead be the exact one.
+        let t = train("33", vec![stop("VVV", Some("2026-06-01T12:00:00-07:00"))]);
+        assert_eq!(trip_id(match_train(&feed, &t)), "T33A");
     }
 
     #[test]

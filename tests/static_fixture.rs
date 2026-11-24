@@ -36,6 +36,15 @@ fn stop_code_resolves() {
 }
 
 #[test]
+fn agency_timezone_is_toronto() {
+    let feed = load();
+    assert_eq!(feed.agency_timezone(), "America/Toronto");
+    // Stops keep their own zones; stop times are not read in them.
+    let vancouver = feed.stop_id_for_code("VCVR").unwrap();
+    assert_eq!(feed.stop_timezone(vancouver), Some("America/Vancouver"));
+}
+
+#[test]
 fn train_26_has_two_trips() {
     let trips = load().trips_by_short_name("26").to_vec();
     assert_eq!(trips.len(), 2);

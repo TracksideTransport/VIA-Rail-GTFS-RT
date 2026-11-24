@@ -183,17 +183,17 @@ fn effective_poll(train: &Train, now: Timestamp) -> Timestamp {
 
 /// Whether any aligned stop's tracker scheduled time is further than `threshold` from the static
 /// one. Departures are compared with static departures and arrivals with static arrivals; a pair
-/// with either side missing (or a stop without a known zone) is skipped. Static times are read in
-/// the stop's `stop_timezone`, as the matcher reads them.
+/// with either side missing is skipped. Static times are read in the agency's time zone, as GTFS
+/// defines them and as the matcher reads them.
 fn has_schedule_drift(feed: &StaticFeed, run: &Run<'_>, threshold: SignedDuration) -> bool {
+    let zone = feed.agency_timezone();
     run.aligned.iter().any(|aligned| {
-        let (Some(stop), Some(stop_time), Some(zone)) = (
+        let (Some(stop), Some(stop_time)) = (
             run.train.stops.get(aligned.tracker_index),
             run.trip
                 .stop_times
                 .iter()
                 .find(|st| st.stop_sequence == aligned.stop_sequence),
-            feed.stop_timezone(&aligned.stop_id),
         ) else {
             return false;
         };
@@ -361,6 +361,8 @@ mod test_support {
         A,AAA,Alpha,America/Toronto\nB,BBB,Beta,America/Toronto\nC,CCC,Gamma,America/Toronto\n";
     const CALENDAR: &str = "service_id,start_date,end_date,monday,tuesday,wednesday,thursday,friday,saturday,sunday\n\
         S1,20260101,20261231,1,1,1,1,1,1,1\nS2,20260101,20261231,0,0,0,0,0,0,0\n";
+    const AGENCY: &str =
+        "agency_name,agency_url,agency_timezone\nRail,https://example.com,America/Toronto\n";
 
     pub(super) fn feed() -> StaticFeed {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -370,6 +372,7 @@ mod test_support {
             ("stop_times.txt", STOP_TIMES),
             ("stops.txt", STOPS),
             ("calendar.txt", CALENDAR),
+            ("agency.txt", AGENCY),
         ] {
             writer.start_file(name, options).unwrap();
             writer.write_all(body.as_bytes()).unwrap();

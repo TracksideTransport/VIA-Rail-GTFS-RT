@@ -3,9 +3,10 @@
 //! The expected counts were taken from the fixtures themselves; refreshing either fixture means
 //! updating them.
 
-use jiff::civil::date;
+use jiff::{SignedDuration, civil::date};
 use via_rail_gtfs_rt::matcher::{MatchOutcome, align_stops, match_train};
 use via_rail_gtfs_rt::static_feed::StaticFeed;
+use via_rail_gtfs_rt::timeutil::gtfs_time_to_timestamp;
 use via_rail_gtfs_rt::tracker::{Train, parse_tracker};
 
 const TRACKER: &[u8] = include_bytes!("fixtures/allData.json");
@@ -133,5 +134,50 @@ fn every_matched_train_aligns_in_order() {
             "{}",
             train.number
         );
+    }
+}
+
+#[test]
+fn vancouver_departure_is_read_in_the_agency_zone() {
+    let feed = feed();
+    let trains = trains();
+    let runs: Vec<&Train> = trains
+        .iter()
+        .filter(|t| t.stops.first().is_some_and(|s| s.code == "VCVR"))
+        .collect();
+    // Train 2 leaves Vancouver on 2026-11-20 and 2026-11-23.
+    let dates: Vec<_> = runs
+        .iter()
+        .map(|t| (t.number.as_str(), t.service_date))
+        .collect();
+    assert_eq!(
+        dates,
+        [("2", date(2026, 11, 20)), ("2", date(2026, 11, 23))]
+    );
+    for run in runs {
+        let MatchOutcome::Matched(trip) = match_train(&feed, run) else {
+            panic!("train 2 on {} should match", run.service_date);
+        };
+        let (aligned, _) = align_stops(&feed, trip, run);
+        let first = aligned.first().unwrap();
+        assert_eq!(first.tracker_index, 0);
+        let secs = trip
+            .stop_times
+            .iter()
+            .find(|st| st.stop_sequence == first.stop_sequence)
+            .and_then(|st| st.departure_secs)
+            .unwrap();
+        assert_eq!(secs, 17 * 3600, "static 17:00:00");
+        // The tracker says 15:00 at -07:00, which is 22:00Z: 17:00 in Toronto (EST).
+        let tracker = run.stops[0].departure.as_ref().unwrap().scheduled.unwrap();
+        let agency =
+            gtfs_time_to_timestamp(run.service_date, secs, feed.agency_timezone()).unwrap();
+        assert_eq!(tracker.duration_since(agency), SignedDuration::ZERO);
+        // Read in the stop's own zone, 17:00 in Vancouver (UTC-7 there in November 2026, as the
+        // tracker's offset also shows) would be two hours late.
+        let zone = feed.stop_timezone(&first.stop_id).unwrap();
+        assert_eq!(zone, "America/Vancouver");
+        let local = gtfs_time_to_timestamp(run.service_date, secs, zone).unwrap();
+        assert_eq!(local.duration_since(tracker), SignedDuration::from_hours(2));
     }
 }
