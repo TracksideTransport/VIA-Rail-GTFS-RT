@@ -71,7 +71,9 @@ fn fixture_first_train_in_detail() {
     assert_eq!(train.alerts[0].header.fr, "Avis général");
     assert_eq!(train.alerts[0].url.en, "");
 
-    // Origin: Vancouver at 15:00 -07:00 (the offset as the tracker writes it); departure only.
+    // Origin: Vancouver at 15:00 local on 2026-11-20. The tz database in use (2026) has British
+    // Columbia on permanent UTC-7, so that is 22:00Z, which is also what the tracker's own
+    // `-07:00` says. Departure only.
     let origin = &train.stops[0];
     assert_eq!(origin.code, "VCVR");
     assert_eq!(origin.tz, "America/Vancouver");
@@ -99,4 +101,60 @@ fn fixture_stop_shapes() {
         snap.trains.iter().filter(|t| !t.alerts.is_empty()).count(),
         18
     );
+}
+
+/// The tracker's UTC offsets are wrong for western zones in winter (Vancouver says -07:00 for
+/// UTC-8, and so on), so every instant must come from the wall-clock digits and the stop's zone.
+/// Formatting each resolved instant back in the stop's zone must reproduce the source digits.
+#[test]
+fn fixture_wall_clock_digits_survive_resolution() {
+    const WALL_CLOCK: &str = "%Y-%m-%dT%H:%M:%S";
+    let source: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(FIXTURE).unwrap();
+    let snap = snapshot();
+    assert_eq!(source.len(), snap.trains.len());
+
+    let mut checked = 0;
+    let mut check = |zone: &jiff::tz::TimeZone, raw: &serde_json::Value, got: Option<Timestamp>| {
+        let Some(raw) = raw.as_str() else {
+            assert_eq!(got, None, "a null time must be None");
+            return;
+        };
+        let Some(instant) = got else {
+            assert_eq!(raw, "&mdash;", "only the placeholder may resolve to None");
+            return;
+        };
+        let local = zone.to_datetime(instant).strftime(WALL_CLOCK).to_string();
+        assert_eq!(local, raw[..19], "source {raw}");
+        checked += 1;
+    };
+
+    for ((key, train_json), train) in source.iter().zip(&snap.trains) {
+        let times = train_json["times"].as_array().unwrap();
+        assert_eq!(times.len(), train.stops.len(), "{key}");
+        for (raw, stop) in times.iter().zip(&train.stops) {
+            let zone = jiff::tz::TimeZone::get(&stop.tz).unwrap();
+            check(&zone, &raw["scheduled"], stop.scheduled);
+            check(&zone, &raw["estimated"], stop.estimated);
+            for (name, event) in [("arrival", &stop.arrival), ("departure", &stop.departure)] {
+                let Some(event) = event else {
+                    assert!(raw.get(name).is_none(), "{key} {name}");
+                    continue;
+                };
+                for (field, got) in [
+                    ("scheduled", event.scheduled),
+                    ("estimated", event.estimated),
+                ] {
+                    // Some events omit `estimated`; the parser reports that as None too.
+                    match raw[name].get(field) {
+                        Some(value) => check(&zone, value, got),
+                        None => assert_eq!(got, None, "{key} {name}.{field}"),
+                    }
+                }
+            }
+        }
+    }
+    // 803 scheduled + 570 estimated on the stops, 739 + 729 on arrivals, 743 + 733 on departures,
+    // less 397 that are null in the source (for example an event with `"estimated": null`).
+    assert_eq!(checked, 3920);
 }

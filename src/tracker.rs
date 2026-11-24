@@ -4,13 +4,29 @@
 //! a bare `"665"`. The key only identifies the train: its number is the text before the first
 //! space, and the service date comes from the train's `instance` field, never from the key.
 //!
+//! # Stop times
+//!
+//! The UTC offsets the tracker writes on stop times are not trusted: the date and time digits
+//! agree with the static schedule, which is also read as local time in the stop's zone, so
+//! the digits and the stop's `tz` name are authoritative. Every `scheduled` and `estimated` time
+//! on a stop and on its `arrival` and `departure` is read as the wall-clock date and time in the
+//! stop's own `tz` zone and resolved to an instant from that; the offset in the string is
+//! ignored. A stop whose `tz` is missing or not a known zone keeps its place but gets `None` for
+//! all of its times. `poll` is UTC (`Z`) and is parsed as written.
+//!
+//! # Tolerance
+//!
 //! The feed is not under our control, so parsing is tolerant. A train that cannot be converted is
 //! counted in [`TrackerSnapshot::skipped`] instead of failing the whole snapshot; a body that is
 //! not a JSON object at all is an error.
 
 use std::fmt;
 
-use jiff::{Timestamp, civil::Date};
+use jiff::{
+    Timestamp,
+    civil::{Date, DateTime},
+    tz::TimeZone,
+};
 use serde::{Deserialize, Deserializer};
 
 /// A parsed tracker response.
@@ -176,20 +192,20 @@ struct RawTrain {
 struct RawStop {
     code: Option<String>,
     tz: Option<String>,
-    #[serde(default, deserialize_with = "lenient_timestamp")]
-    scheduled: Option<Timestamp>,
-    #[serde(default, deserialize_with = "lenient_timestamp")]
-    estimated: Option<Timestamp>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    scheduled: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    estimated: Option<String>,
     arrival: Option<RawEvent>,
     departure: Option<RawEvent>,
 }
 
 #[derive(Deserialize)]
 struct RawEvent {
-    #[serde(default, deserialize_with = "lenient_timestamp")]
-    scheduled: Option<Timestamp>,
-    #[serde(default, deserialize_with = "lenient_timestamp")]
-    estimated: Option<Timestamp>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    scheduled: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    estimated: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -211,11 +227,32 @@ fn lenient_timestamp<'de, D>(deserializer: D) -> Result<Option<Timestamp>, D::Er
 where
     D: Deserializer<'de>,
 {
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(match value {
-        Some(serde_json::Value::String(text)) => text.parse().ok(),
-        _ => None,
-    })
+    Ok(lenient_string(deserializer)?.and_then(|text| text.parse().ok()))
+}
+
+/// Reads a string, yielding `None` for null or any other JSON type instead of failing the
+/// enclosing struct.
+fn lenient_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(
+        match Option::<serde_json::Value>::deserialize(deserializer)? {
+            Some(serde_json::Value::String(text)) => Some(text),
+            _ => None,
+        },
+    )
+}
+
+/// Resolves a stop time to an instant from its wall-clock date and time in `zone`.
+///
+/// The UTC offset in `text` is ignored (see the module documentation). A local time that occurs
+/// twice (clocks going back) resolves to the earlier instant, and one that does not occur (clocks
+/// going forward) is shifted forward by the length of the gap: jiff's "compatible" rule. `None`
+/// if `text` is not a date and time or there is no zone.
+fn resolve_wall_clock(text: Option<&str>, zone: Option<&TimeZone>) -> Option<Timestamp> {
+    let local: DateTime = text?.parse().ok()?;
+    zone?.to_ambiguous_timestamp(local).compatible().ok()
 }
 
 /// Converts one entry of the response, or `None` if it cannot be a train.
@@ -267,21 +304,22 @@ where
 
 fn convert_stop(raw: RawStop) -> Option<TrackerStop> {
     let code = raw.code.filter(|code| !code.is_empty())?;
+    let tz = raw.tz.unwrap_or_default();
+    // An unknown zone makes the stop's times unusable, not the stop itself.
+    let zone = TimeZone::get(&tz).ok();
+    let resolve = |text: &Option<String>| resolve_wall_clock(text.as_deref(), zone.as_ref());
+    let event = |raw: RawEvent| StopEvent {
+        scheduled: resolve(&raw.scheduled),
+        estimated: resolve(&raw.estimated),
+    };
     Some(TrackerStop {
+        scheduled: resolve(&raw.scheduled),
+        estimated: resolve(&raw.estimated),
+        arrival: raw.arrival.map(event),
+        departure: raw.departure.map(event),
         code,
-        tz: raw.tz.unwrap_or_default(),
-        scheduled: raw.scheduled,
-        estimated: raw.estimated,
-        arrival: raw.arrival.map(convert_event),
-        departure: raw.departure.map(convert_event),
+        tz,
     })
-}
-
-fn convert_event(raw: RawEvent) -> StopEvent {
-    StopEvent {
-        scheduled: raw.scheduled,
-        estimated: raw.estimated,
-    }
 }
 
 fn convert_alert(raw: RawAlert) -> TrackerAlert {
@@ -438,7 +476,7 @@ mod tests {
              "estimated":"2026-11-20T10:00:00-05:00","scheduled":"2026-11-20T09:55:00-05:00",
              "departure":{"estimated":"2026-11-20T10:00:00-05:00",
                           "scheduled":"2026-11-20T09:55:00-05:00"}},
-            {"code":"BBBB","tz":"America/Vancouver",
+            {"code":"BBBB","tz":"America/Regina",
              "estimated":"2026-11-20T12:30:00-08:00","scheduled":"2026-11-20T12:00:00-08:00",
              "arrival":{"estimated":"2026-11-20T12:30:00-08:00",
                         "scheduled":"2026-11-20T12:00:00-08:00"}}
@@ -458,10 +496,101 @@ mod tests {
         assert_eq!(
             stops[1].arrival,
             Some(StopEvent {
-                scheduled: Some(ts("2026-11-20T20:00:00Z")),
-                estimated: Some(ts("2026-11-20T20:30:00Z")),
+                scheduled: Some(ts("2026-11-20T18:00:00Z")),
+                estimated: Some(ts("2026-11-20T18:30:00Z")),
             })
         );
+    }
+
+    /// One stop in `tz` whose scheduled and estimated times are the given strings.
+    fn one_stop(tz: &str, scheduled: &str, estimated: &str) -> TrackerStop {
+        let times = format!(
+            r#"[{{"code":"AAAA","tz":{tz:?},"scheduled":{scheduled:?},"estimated":{estimated:?},
+                "arrival":{{"scheduled":{scheduled:?},"estimated":{estimated:?}}},
+                "departure":{{"scheduled":{scheduled:?},"estimated":{estimated:?}}}}}]"#
+        );
+        let mut snap = parse_one("2", &train_json(&times));
+        snap.trains.remove(0).stops.remove(0)
+    }
+
+    #[test]
+    fn offset_in_string_is_ignored_wall_clock_wins() {
+        // The string says -05:00 but Regina is UTC-6 all year (no daylight time, so the test
+        // does not depend on a tz rule change), so 10:26 local is 16:26Z. The same applies to
+        // the arrival and departure sub-objects.
+        let stop = one_stop(
+            "America/Regina",
+            "2026-11-23T10:26:00-05:00",
+            "2026-11-23T10:41:00-05:00",
+        );
+        let (scheduled, estimated) = (ts("2026-11-23T16:26:00Z"), ts("2026-11-23T16:41:00Z"));
+        assert_eq!(stop.scheduled, Some(scheduled));
+        assert_eq!(stop.estimated, Some(estimated));
+        for event in [stop.arrival.unwrap(), stop.departure.unwrap()] {
+            assert_eq!(event.scheduled, Some(scheduled));
+            assert_eq!(event.estimated, Some(estimated));
+        }
+    }
+
+    #[test]
+    fn offset_value_does_not_matter() {
+        // 15:00 in Regina (UTC-6) is 21:00Z whatever offset the string carries.
+        for offset in ["-07:00", "-06:00", "-05:00", "+00:00", "+05:30"] {
+            let at = format!("2026-11-20T15:00:00{offset}");
+            let stop = one_stop("America/Regina", &at, "&mdash;");
+            assert_eq!(stop.scheduled, Some(ts("2026-11-20T21:00:00Z")), "{offset}");
+        }
+    }
+
+    #[test]
+    fn toronto_stop_is_unchanged() {
+        let stop = one_stop(
+            "America/Toronto",
+            "2026-11-20T09:55:00-05:00",
+            "2026-11-20T10:00:00-05:00",
+        );
+        assert_eq!(stop.scheduled, Some(ts("2026-11-20T14:55:00Z")));
+        assert_eq!(stop.estimated, Some(ts("2026-11-20T15:00:00Z")));
+    }
+
+    #[test]
+    fn unknown_or_missing_tz_gives_none_but_keeps_stop() {
+        for tz in ["Not/AZone", ""] {
+            let stop = one_stop(tz, "2026-11-20T09:55:00-05:00", "2026-11-20T10:00:00-05:00");
+            assert_eq!(stop.code, "AAAA", "{tz:?}");
+            assert_eq!(stop.scheduled, None, "{tz:?}");
+            assert_eq!(stop.estimated, None, "{tz:?}");
+            for event in [stop.arrival.unwrap(), stop.departure.unwrap()] {
+                assert_eq!(event.scheduled, None, "{tz:?}");
+                assert_eq!(event.estimated, None, "{tz:?}");
+            }
+        }
+        let times = r#"[{"code":"AAAA","scheduled":"2026-11-20T09:55:00-05:00"}]"#;
+        let snap = parse_one("2", &train_json(times));
+        assert_eq!(snap.trains[0].stops[0].scheduled, None);
+    }
+
+    #[test]
+    fn dst_fold_resolves_to_the_earlier_instant() {
+        // 01:30 on 2026-11-01 happens twice in Toronto (EDT, then EST). Compatible resolution
+        // takes the earlier one, EDT = 05:30Z, whatever offset the string carries.
+        for offset in ["-04:00", "-05:00"] {
+            let at = format!("2026-11-01T01:30:00{offset}");
+            let stop = one_stop("America/Toronto", &at, &at);
+            assert_eq!(stop.scheduled, Some(ts("2026-11-01T05:30:00Z")), "{offset}");
+        }
+    }
+
+    #[test]
+    fn dst_gap_resolves_forward() {
+        // 02:30 on 2026-03-08 does not exist in Toronto; compatible resolution shifts it
+        // forward by the gap to 03:30 EDT = 07:30Z.
+        let stop = one_stop(
+            "America/Toronto",
+            "2026-03-08T02:30:00-05:00",
+            "2026-03-08T02:30:00-05:00",
+        );
+        assert_eq!(stop.scheduled, Some(ts("2026-03-08T07:30:00Z")));
     }
 
     #[test]
