@@ -55,7 +55,7 @@ Tests are offline. A test that calls VIA Rail's endpoints stays `#[ignore]` with
 - Do not commit secrets or `.env` files.
 - Do not weaken `deny.toml`, the clippy bar, or a validator gate to make a build pass.
 - Do not push tags, publish images, or run release workflows unless the user explicitly asks.
-- Do not poll VIA Rail's endpoints from tests or from more than one process in the service.
+- Do not poll VIA Rail's endpoints from tests or from more than one process in the service. The one sanctioned scheduled live call is the `validate-live` job in `.github/workflows/validate-feeds.yml`: one capture (the service started once, stopped right after the first generation), at most once per day, never on pull requests. Do not add another scheduled or per-PR live call.
 
 ## Pull requests and commits
 

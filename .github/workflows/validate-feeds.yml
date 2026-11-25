@@ -1,0 +1,275 @@
+name: Validate feeds
+
+# Two jobs.
+#
+# validate-golden  Offline. Runs the MobilityData static GTFS validator on tests/fixtures/viarail.zip
+#                  and the MobilityData GTFS-Realtime validator on the three golden feeds in
+#                  tests/golden/ (against that zip). Runs on pull requests, daily, and on demand.
+#                  It makes no request to VIA Rail.
+# validate-live    The ONE sanctioned live call to VIA Rail (see AGENTS.md). Scheduled once a day and
+#                  on demand, never on pull requests. It starts the service once, waits for the first
+#                  generation, fetches the four /v1/current files, stops the service right away, and
+#                  validates that single capture with the same validators.
+#
+# Gate: ERROR-severity notices fail the job unless the code is in .github/validator-allowlist.json
+# (each entry needs a written reason). Warnings and infos are uploaded in the reports but never fail.
+#
+# GTFS validator: MobilityData gtfs-validator, a normal release, pinned by version and SHA-256.
+#
+# GTFS-Realtime validator: MobilityData/gtfs-realtime-validator publishes no release, no tag and no
+# Maven Central artifact (only mutable SNAPSHOT jars in GitHub Packages, which need a token). So it
+# is built here from one pinned commit: the step fails unless `git rev-parse HEAD` equals that full
+# SHA. The build resolves that repository's Maven dependencies from the network, so the jar is not
+# byte-reproducible; only the source is pinned. Nothing is cached.
+#
+# UNPROVEN UNTIL ITS FIRST CI RUN: the gtfs-validator half was run locally. The GTFS-Realtime half
+# was NOT built or run on any development machine (its build was out of bounds there); the commands
+# follow that repository's README and pom.xml. If the first run fails, the things most likely to
+# need a tweak are:
+#   - the built jar's name or path (taken from the pom: <artifactId>-<version>-<classifier>.jar with
+#     classifier withAllDependencies, under gtfs-realtime-validator-lib/target/),
+#   - the Maven invocation (parent POM repositories such as repo.camsys-apps.com may be gone) and
+#     the -DskipTests / --batch-mode flags,
+#   - the JDK (the pom compiles for Java 17; Temurin 17 is used for both validators),
+#   - the batch CLI flags `-gtfs` and `-gtfsRealtimePath` and the `*.pb.results.json` output shape
+#     that scripts/validator-gate.py reads (errorMessage.validationRule.{errorId,severity}).
+
+on:
+  pull_request:
+  schedule:
+    # One entry, once a day: this is the only schedule, so validate-live runs at most daily.
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GTFS_VALIDATOR_VERSION: "8.0.1"
+  GTFS_VALIDATOR_SHA256: 19293ddd9b6f954f216d4f12054bd8a3232921751c4484339e339764a91000e2
+  RT_VALIDATOR_COMMIT: 7041fa3fcaf674bf730e17325c179d329cdff6f2
+
+jobs:
+  validate-golden:
+    name: Validate golden feeds (offline)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Each downloaded or built jar lives alone in its own directory, away from the scripts.
+      - name: Install the GTFS validator (checksum-pinned)
+        run: |
+          mkdir -p "$RUNNER_TEMP/gtfs-validator"
+          jar="$RUNNER_TEMP/gtfs-validator/gtfs-validator-${GTFS_VALIDATOR_VERSION}-cli.jar"
+          curl --fail --location --silent --show-error --retry 3 --retry-delay 10 --retry-all-errors --output "$jar" \
+            "https://github.com/MobilityData/gtfs-validator/releases/download/v${GTFS_VALIDATOR_VERSION}/gtfs-validator-${GTFS_VALIDATOR_VERSION}-cli.jar"
+          printf '%s  %s\n' "$GTFS_VALIDATOR_SHA256" "$jar" | sha256sum --check --strict
+
+      - name: Build the GTFS-Realtime validator (pinned commit)
+        run: |
+          src="$RUNNER_TEMP/gtfs-realtime-validator-src"
+          mkdir -p "$src"
+          cd "$src"
+          git init --quiet
+          git remote add origin https://github.com/MobilityData/gtfs-realtime-validator.git
+          git fetch --quiet --depth 1 origin "$RT_VALIDATOR_COMMIT"
+          git checkout --quiet --detach FETCH_HEAD
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$RT_VALIDATOR_COMMIT" ]; then
+            echo "::error::gtfs-realtime-validator is at $head, expected $RT_VALIDATOR_COMMIT"
+            exit 1
+          fi
+          cd gtfs-realtime-validator-lib
+          mvn --batch-mode --no-transfer-progress -DskipTests package
+          shopt -s nullglob
+          jars=(target/*-withAllDependencies.jar)
+          if [ "${#jars[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one target/*-withAllDependencies.jar, found ${#jars[@]}"
+            ls -l target
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/gtfs-realtime-validator"
+          cp "${jars[0]}" "$RUNNER_TEMP/gtfs-realtime-validator/validator.jar"
+
+      # --date pins the date-dependent rules (feed expiry) to the fixture's day.
+      - name: Validate the static fixture (GTFS validator)
+        run: |
+          mkdir -p "$RUNNER_TEMP/static-report"
+          java -jar "$RUNNER_TEMP/gtfs-validator/gtfs-validator-${GTFS_VALIDATOR_VERSION}-cli.jar" \
+            --input tests/fixtures/viarail.zip \
+            --output_base "$RUNNER_TEMP/static-report" \
+            --pretty --skip_validator_update --date 2026-11-24
+
+      - name: Gate the static report
+        run: python3 -I scripts/validator-gate.py gtfs-validator "$RUNNER_TEMP/static-report" .github/validator-allowlist.json
+
+      # The validator takes a file's modification time as "now", so give each golden feed the
+      # timestamp in its own header (the fixed moment the golden was built for).
+      - name: Validate the golden feeds (GTFS-Realtime validator)
+        run: |
+          feeds="$RUNNER_TEMP/rt-feeds"
+          mkdir -p "$feeds"
+          for name in trip-updates vehicle-positions alerts; do
+            cp "tests/golden/$name.pb" "$feeds/$name.pb"
+            ts=$(python3 -I scripts/pb-header-timestamp.py "$feeds/$name.pb")
+            touch -d "@$ts" "$feeds/$name.pb"
+          done
+          java -jar "$RUNNER_TEMP/gtfs-realtime-validator/validator.jar" \
+            -gtfs "$PWD/tests/fixtures/viarail.zip" \
+            -gtfsRealtimePath "$feeds"
+
+      - name: Gate the GTFS-Realtime results
+        run: python3 -I scripts/validator-gate.py gtfs-realtime-validator "$RUNNER_TEMP/rt-feeds" .github/validator-allowlist.json
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: golden-validation-reports
+          path: |
+            ${{ runner.temp }}/static-report
+            ${{ runner.temp }}/rt-feeds/*.results.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  validate-live:
+    name: Validate one live capture
+    # Never on pull requests: this job calls VIA Rail's real endpoints.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # A second run never overlaps the first, so there is never more than one live capture at a time.
+    concurrency:
+      group: validate-live
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install the GTFS validator (checksum-pinned)
+        run: |
+          mkdir -p "$RUNNER_TEMP/gtfs-validator"
+          jar="$RUNNER_TEMP/gtfs-validator/gtfs-validator-${GTFS_VALIDATOR_VERSION}-cli.jar"
+          curl --fail --location --silent --show-error --retry 3 --retry-delay 10 --retry-all-errors --output "$jar" \
+            "https://github.com/MobilityData/gtfs-validator/releases/download/v${GTFS_VALIDATOR_VERSION}/gtfs-validator-${GTFS_VALIDATOR_VERSION}-cli.jar"
+          printf '%s  %s\n' "$GTFS_VALIDATOR_SHA256" "$jar" | sha256sum --check --strict
+
+      - name: Build the GTFS-Realtime validator (pinned commit)
+        run: |
+          src="$RUNNER_TEMP/gtfs-realtime-validator-src"
+          mkdir -p "$src"
+          cd "$src"
+          git init --quiet
+          git remote add origin https://github.com/MobilityData/gtfs-realtime-validator.git
+          git fetch --quiet --depth 1 origin "$RT_VALIDATOR_COMMIT"
+          git checkout --quiet --detach FETCH_HEAD
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$RT_VALIDATOR_COMMIT" ]; then
+            echo "::error::gtfs-realtime-validator is at $head, expected $RT_VALIDATOR_COMMIT"
+            exit 1
+          fi
+          cd gtfs-realtime-validator-lib
+          mvn --batch-mode --no-transfer-progress -DskipTests package
+          shopt -s nullglob
+          jars=(target/*-withAllDependencies.jar)
+          if [ "${#jars[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one target/*-withAllDependencies.jar, found ${#jars[@]}"
+            ls -l target
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/gtfs-realtime-validator"
+          cp "${jars[0]}" "$RUNNER_TEMP/gtfs-realtime-validator/validator.jar"
+
+      # The single live capture. VIA_POLL_SECS is the maximum (one year), so the service polls the
+      # tracker exactly once (at startup) before it is stopped; it fetches the static GTFS once too.
+      # The container is stopped as soon as the four files are saved, and again on any failure.
+      - name: Capture the live feeds (one run, then stop)
+        run: |
+          capture="$RUNNER_TEMP/live"
+          mkdir -p "$capture"
+          docker build --tag via-rail-gtfs-rt:validate .
+          stop_service() {
+            docker stop --time 15 via-rail-gtfs-rt-validate >/dev/null 2>&1 || true
+            docker logs via-rail-gtfs-rt-validate >"$capture/service.log" 2>&1 || true
+            docker rm --force via-rail-gtfs-rt-validate >/dev/null 2>&1 || true
+            docker volume rm --force via-rail-gtfs-rt-validate-data >/dev/null 2>&1 || true
+          }
+          trap stop_service EXIT
+          docker volume create via-rail-gtfs-rt-validate-data >/dev/null
+          docker run --detach --name via-rail-gtfs-rt-validate \
+            --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            --mount type=volume,source=via-rail-gtfs-rt-validate-data,destination=/data \
+            --env VIA_POLL_SECS=31536000 \
+            --publish 127.0.0.1:8080:8080 \
+            via-rail-gtfs-rt:validate >/dev/null
+          ready=0
+          for _ in $(seq 1 180); do
+            if curl --fail --silent --output /dev/null --max-time 2 http://127.0.0.1:8080/readyz; then
+              ready=1
+              break
+            fi
+            if [ "$(docker inspect --format '{{.State.Running}}' via-rail-gtfs-rt-validate)" != "true" ]; then
+              echo "::error::the service exited before /readyz was 200"
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::/readyz was not 200 within 180 s"
+            exit 1
+          fi
+          for file in static.zip trip-updates.pb vehicle-positions.pb alerts.pb; do
+            curl --fail --silent --show-error --output "$capture/$file" "http://127.0.0.1:8080/v1/current/$file"
+          done
+          stop_service
+          trap - EXIT
+          ls -l "$capture"
+
+      - name: Validate the captured static GTFS (GTFS validator)
+        run: |
+          mkdir -p "$RUNNER_TEMP/static-report"
+          java -jar "$RUNNER_TEMP/gtfs-validator/gtfs-validator-${GTFS_VALIDATOR_VERSION}-cli.jar" \
+            --input "$RUNNER_TEMP/live/static.zip" \
+            --output_base "$RUNNER_TEMP/static-report" \
+            --pretty --skip_validator_update
+
+      - name: Gate the static report
+        run: python3 -I scripts/validator-gate.py gtfs-validator "$RUNNER_TEMP/static-report" .github/validator-allowlist.json
+
+      - name: Validate the captured feeds (GTFS-Realtime validator)
+        run: |
+          feeds="$RUNNER_TEMP/rt-feeds"
+          mkdir -p "$feeds"
+          cp "$RUNNER_TEMP/live/trip-updates.pb" "$RUNNER_TEMP/live/vehicle-positions.pb" "$RUNNER_TEMP/live/alerts.pb" "$feeds/"
+          java -jar "$RUNNER_TEMP/gtfs-realtime-validator/validator.jar" \
+            -gtfs "$RUNNER_TEMP/live/static.zip" \
+            -gtfsRealtimePath "$feeds"
+
+      - name: Gate the GTFS-Realtime results
+        run: python3 -I scripts/validator-gate.py gtfs-realtime-validator "$RUNNER_TEMP/rt-feeds" .github/validator-allowlist.json
+
+      - name: Upload reports and the capture
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-validation-reports
+          path: |
+            ${{ runner.temp }}/static-report
+            ${{ runner.temp }}/rt-feeds/*.results.json
+            ${{ runner.temp }}/live
+          if-no-files-found: warn
+          retention-days: 30

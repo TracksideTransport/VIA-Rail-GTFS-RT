@@ -133,6 +133,11 @@ VIA_DATA_DIR=./data cargo run --release   # example; this polls VIA Rail's real 
 The tests never call VIA Rail. Any test that would is marked `#[ignore]` with a reason. See
 `AGENTS.md` for the full list of checks that CI runs.
 
+The `validate-feeds` workflow checks the committed fixture and golden feeds with MobilityData's
+GTFS and GTFS-Realtime validators on every pull request and daily. Its `validate-live` job is the
+only scheduled live call to VIA Rail: one capture per day (the service is started once and
+stopped right after its first generation), never on pull requests.
+
 ## How a train is matched to a trip
 
 The tracker reports trains by number and service date; the static feed has trips. For each fresh

@@ -26,3 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Container image: a multi-stage `Dockerfile` (static musl binary on a pinned distroless
   non-root base), `compose.yaml`, `scripts/smoke.sh` (runs the image against a local fake
   upstream), and a full README.
+- Feed validation: golden outputs for the fixture feeds (`tests/golden.rs`) and a
+  `validate-feeds` workflow that runs MobilityData's GTFS and GTFS-Realtime validators on them,
+  plus one live capture per day, failing on ERROR notices not in
+  `.github/validator-allowlist.json`.
