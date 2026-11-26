@@ -120,6 +120,7 @@ jobs:
         env:
           PUBLISH: ${{ steps.select.outputs.publish }}
           VERSION: ${{ steps.select.outputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           if [ "$PUBLISH" != true ]; then
@@ -145,6 +146,13 @@ jobs:
           amd64="$(jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest' "$RUNNER_TEMP/manifest.json")"
           arm64="$(jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest' "$RUNNER_TEMP/manifest.json")"
           test "$amd64" != "$arm64"
+          # A first release (tag push) must build its own image. Reusing digests that already sit
+          # under the version tag would attest provenance for an image this run did not build, so
+          # only a manual re-run of a published tag may take the exact path.
+          if [ "$EVENT_NAME" = push ]; then
+            printf '%s\n' "$IMAGE:$VERSION already exists in the registry; refusing to attest an image this run did not build. Release a new patch version or re-run via workflow_dispatch." >&2
+            exit 1
+          fi
           printf 'state=exact\namd64_digest=%s\narm64_digest=%s\n' "$amd64" "$arm64" >>"$GITHUB_OUTPUT"
 
   gates:
