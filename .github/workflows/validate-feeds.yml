@@ -40,6 +40,15 @@ on:
     # One entry, once a day: this is the only schedule, so validate-live runs at most daily.
     - cron: "17 6 * * *"
   workflow_dispatch:
+  # release-gates.yml calls this workflow for the offline golden validation only. A called
+  # workflow sees the caller's event name (a release is a tag push or a manual run), so
+  # validate-live is also guarded by this input, whose default keeps a caller offline.
+  workflow_call:
+    inputs:
+      offline_only:
+        description: Run only validate-golden; never the live capture.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -142,8 +151,10 @@ jobs:
 
   validate-live:
     name: Validate one live capture
-    # Never on pull requests: this job calls VIA Rail's real endpoints.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Never on pull requests, and never when called by another workflow (offline_only is true
+    # there; it is unset on this workflow's own schedule and manual runs): this job calls VIA
+    # Rail's real endpoints.
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && inputs.offline_only != true
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # A second run never overlaps the first, so there is never more than one live capture at a time.

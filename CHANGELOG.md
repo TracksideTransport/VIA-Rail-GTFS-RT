@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-25
+
 ### Added
 
 - Crate scaffold with a library and a binary, a GTFS time helper (`timeutil`) that converts a
@@ -30,3 +32,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `validate-feeds` workflow that runs MobilityData's GTFS and GTFS-Realtime validators on them,
   plus one live capture per day, failing on ERROR notices not in
   `.github/validator-allowlist.json`.
+- Release pipeline: tag-triggered `release.yml` gated by `release-gates.yml` (CI, golden feed
+  validation, `cargo deny`, `cargo audit`), multi-arch (amd64, arm64) image on GHCR with SPDX
+  SBOM, Grype scan, and build provenance; branch and tag rulesets in `.github/rulesets/`.

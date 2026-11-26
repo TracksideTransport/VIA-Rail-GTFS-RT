@@ -1,0 +1,449 @@
+name: Release
+
+# Builds, gates and (only for a release) publishes the via-rail-gtfs-rt image.
+#
+# What publishes (scripts/release-context.sh decides; nothing else can):
+#   - a push of a tag vX.Y.Z or vX.Y.Z-PRERELEASE, and
+#   - a manual run dispatched ON such a tag with publish=true (re-runs that tag's release, for
+#     example after a registry outage; already published digests are verified, not rebuilt).
+# Every other manual run is a dry run: the same gates, builds, smoke tests, SBOMs and scans, with
+# the evidence uploaded as workflow artifacts, but no push, no attestation and no GitHub Release.
+# Pull requests never trigger this workflow.
+#
+# Every job runs on the triggering commit (github.sha), and the workflow file itself comes from
+# that commit, so the release controls of a tag are the ones in that tag. A broken control is
+# fixed by releasing a new patch version, never by moving a tag (tags are immutable, see
+# .github/rulesets/release-tags.json).
+#
+# Jobs:
+#   context    selects tag, version and publish; for a tag, verifies that the checkout is the
+#              tag's commit and that Cargo.toml, CHANGELOG.md and THIRD_PARTY_LICENSES.html
+#              match it (scripts/check-release-metadata.sh); when publishing, reads whether the
+#              version tag already exists in GHCR.
+#   gates      release-gates.yml: ci.yml, the golden feed validation, the license notice, and the
+#              cargo deny / cargo audit / Cargo.lock SBOM evidence.
+#   platform   per architecture, on a native runner: builds the static musl image from the
+#              Dockerfile (pushed by digest when publishing, loaded locally in a dry run), checks
+#              the image contract, smoke-tests it against a local fake upstream, writes its SPDX
+#              SBOM and Grype report, fails on any Grype match, and attests the SBOM to the exact
+#              digest.
+#   publish    assembles the multi-arch tags (X.Y.Z, X.Y and latest; a pre-release gets only its
+#              own tag), attests SLSA build provenance for the index digest, and creates the
+#              GitHub Release with the notes from CHANGELOG.md and every piece of evidence.
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish. Only allowed on a run dispatched on a release tag; false is a dry run.
+        required: true
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/sohampatwardhan/via-rail-gtfs-rt
+
+jobs:
+  context:
+    name: Resolve release context
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      tag: ${{ steps.select.outputs.tag }}
+      version: ${{ steps.select.outputs.version }}
+      prerelease: ${{ steps.select.outputs.prerelease }}
+      publish: ${{ steps.select.outputs.publish }}
+      revision: ${{ steps.verify.outputs.revision }}
+      manifest_state: ${{ steps.manifest.outputs.state }}
+      amd64_digest: ${{ steps.manifest.outputs.amd64_digest }}
+      arm64_digest: ${{ steps.manifest.outputs.arm64_digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select tag, version and publish
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+        run: scripts/release-context.sh select "$EVENT_NAME" "$REF_TYPE" "$REF_NAME" "$PUBLISH_INPUT" "$GITHUB_OUTPUT"
+
+      - name: Verify the tagged source and release metadata
+        id: verify
+        env:
+          TAG: ${{ steps.select.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$TAG" ]; then
+            scripts/release-context.sh verify "$TAG" . "$GITHUB_OUTPUT"
+            revision="$(sed -n 's/^revision=//p' "$GITHUB_OUTPUT" | tail -n 1)"
+          else
+            revision="$(git rev-parse --verify HEAD)"
+            printf 'revision=%s\n' "$revision" >>"$GITHUB_OUTPUT"
+          fi
+          # Anchor every later job to the commit that triggered this run.
+          test "$revision" = "$GITHUB_SHA"
+
+      - name: Log in to GitHub Container Registry for inspection
+        if: steps.select.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx for manifest inspection
+        if: steps.select.outputs.publish == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # absent: build and push. exact: a previous run already published this version; reuse its
+      # two platform digests. A dry run never looks at the registry.
+      - name: Resolve the existing-manifest state
+        id: manifest
+        env:
+          PUBLISH: ${{ steps.select.outputs.publish }}
+          VERSION: ${{ steps.select.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH" != true ]; then
+            printf 'state=dry-run\n' >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          error_file="$RUNNER_TEMP/manifest-inspect.err"
+          if ! docker buildx imagetools inspect "$IMAGE:$VERSION" --raw \
+            >"$RUNNER_TEMP/manifest.json" 2>"$error_file"; then
+            if grep -Eqi 'manifest unknown|not found' "$error_file"; then
+              printf 'state=absent\n' >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+            cat "$error_file" >&2
+            exit 1
+          fi
+          jq -e '
+            (.manifests | type == "array" and length == 2) and
+            ([.manifests[] | .platform.os + "/" + .platform.architecture] | sort
+              == ["linux/amd64", "linux/arm64"]) and
+            all(.manifests[]; (.digest | test("^sha256:[0-9a-f]{64}$")))
+          ' "$RUNNER_TEMP/manifest.json" >/dev/null
+          amd64="$(jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest' "$RUNNER_TEMP/manifest.json")"
+          arm64="$(jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest' "$RUNNER_TEMP/manifest.json")"
+          test "$amd64" != "$arm64"
+          printf 'state=exact\namd64_digest=%s\narm64_digest=%s\n' "$amd64" "$arm64" >>"$GITHUB_OUTPUT"
+
+  gates:
+    name: Release gates
+    needs: context
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-gates.yml
+    with:
+      release: true
+
+  platform:
+    name: Image linux/${{ matrix.arch }}
+    needs: [context, gates]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      ARCH: ${{ matrix.arch }}
+      SLUG: linux-${{ matrix.arch }}
+      LOCAL_IMAGE: via-rail-gtfs-rt:release-linux-${{ matrix.arch }}
+      PUBLISH: ${{ needs.context.outputs.publish }}
+      MANIFEST_STATE: ${{ needs.context.outputs.manifest_state }}
+      VERSION: ${{ needs.context.outputs.version }}
+      REVISION: ${{ needs.context.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the checkout is the release revision
+        run: test "$(git rev-parse --verify HEAD)" = "$REVISION"
+
+      - name: Log in to GitHub Container Registry
+        if: needs.context.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # A single-platform image manifest, pushed by digest only (no tag yet). BuildKit's own
+      # SBOM and provenance stay off: they would turn the result into an index, which cannot be
+      # an input to the two-platform index assembled later. The SBOM and provenance are attested
+      # separately once the digest has passed the gates. No build cache in a release.
+      - name: Build and push by digest
+        id: build
+        if: needs.context.outputs.publish == 'true' && needs.context.outputs.manifest_state == 'absent'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            OCI_VERSION=${{ needs.context.outputs.version }}
+            OCI_REVISION=${{ needs.context.outputs.revision }}
+          sbom: false
+          provenance: false
+
+      - name: Build locally (dry run)
+        if: needs.context.outputs.publish != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          tags: ${{ env.LOCAL_IMAGE }}
+          load: true
+          build-args: |
+            OCI_VERSION=${{ needs.context.outputs.version }}
+            OCI_REVISION=${{ needs.context.outputs.revision }}
+          sbom: false
+          provenance: false
+
+      - name: Select this platform's exact digest
+        id: candidate
+        if: needs.context.outputs.publish == 'true'
+        env:
+          EXISTING_DIGEST: ${{ matrix.arch == 'amd64' && needs.context.outputs.amd64_digest || needs.context.outputs.arm64_digest }}
+          BUILT_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ "$MANIFEST_STATE" = exact ]; then digest="$EXISTING_DIGEST"; else digest="$BUILT_DIGEST"; fi
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
+
+      # Everything below tests the bytes in the registry, not a local rebuild.
+      - name: Pull the exact digest
+        if: needs.context.outputs.publish == 'true'
+        env:
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE@$DIGEST"
+          docker tag "$IMAGE@$DIGEST" "$LOCAL_IMAGE"
+
+      - name: Verify the image contract
+        run: scripts/verify-release-image.sh "$LOCAL_IMAGE" "$VERSION" "$REVISION" "$ARCH"
+
+      - name: Smoke-test the image (local fake upstream)
+        env:
+          SMOKE_UPSTREAM_BIND: 0.0.0.0
+        run: scripts/smoke.sh "$LOCAL_IMAGE"
+
+      - name: Install checksum-pinned release scanners
+        run: |
+          scripts/install-release-scanners.sh "$RUNNER_TEMP/release-tools"
+          printf '%s\n' "$RUNNER_TEMP/release-tools" >>"$GITHUB_PATH"
+
+      - name: Generate the SBOM, Grype report and digest records
+        env:
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-evidence release-diagnostics digests
+          sbom_tmp="release-diagnostics/$SLUG-sbom.partial.json"
+          grype_tmp="release-diagnostics/$SLUG-grype.partial.json"
+          syft "$LOCAL_IMAGE" -o spdx-json="$sbom_tmp"
+          scripts/release-vulnerability-policy.sh validate-sbom "$sbom_tmp"
+          mv "$sbom_tmp" "release-evidence/$SLUG-sbom.spdx.json"
+
+          grype "$LOCAL_IMAGE" -o json >"$grype_tmp"
+          scripts/release-vulnerability-policy.sh summarize "$grype_tmp" "release-evidence/$SLUG-cves-grype.txt"
+          mv "$grype_tmp" "release-evidence/$SLUG-cves-grype.json"
+
+          if [ "$PUBLISH" = true ]; then
+            scripts/release-vulnerability-policy.sh write-digest "$DIGEST" "digests/$SLUG"
+            scripts/release-vulnerability-policy.sh write-digest "$DIGEST" "release-evidence/$SLUG-image-digest.txt"
+          fi
+          docker image inspect "$LOCAL_IMAGE" >"release-evidence/$SLUG-image-inspect.json"
+          {
+            printf '### Grype matches (%s)\n\n```\n' "$SLUG"
+            cat "release-evidence/$SLUG-cves-grype.txt"
+            printf '```\n'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the platform evidence
+        id: full_upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-platform-linux-${{ matrix.arch }}
+          path: |
+            digests/
+            release-evidence/
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+      - name: Keep partial diagnostics after an earlier failure
+        if: always() && steps.full_upload.outcome != 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-platform-linux-${{ matrix.arch }}-partial-${{ github.run_attempt }}
+          path: |
+            release-diagnostics/
+            release-evidence/
+            digests/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Enforce zero Grype matches
+        run: scripts/release-vulnerability-policy.sh enforce "release-evidence/$SLUG-cves-grype.json"
+
+      - name: Attest the SBOM to the exact platform digest
+        if: needs.context.outputs.publish == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.candidate.outputs.digest }}
+          sbom-path: release-evidence/${{ env.SLUG }}-sbom.spdx.json
+          push-to-registry: true
+
+  publish:
+    name: Publish the release
+    needs: [context, gates, platform]
+    if: ${{ !cancelled() && needs.context.outputs.publish == 'true' && needs.gates.result == 'success' && needs.platform.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.context.outputs.tag }}
+      VERSION: ${{ needs.context.outputs.version }}
+      PRERELEASE: ${{ needs.context.outputs.prerelease }}
+      REVISION: ${{ needs.context.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the checkout is the release revision
+        run: test "$(git rev-parse --verify HEAD)" = "$REVISION"
+
+      - name: Download the amd64 evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-platform-linux-amd64
+          path: platform
+
+      - name: Download the arm64 evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-platform-linux-arm64
+          path: platform
+
+      - name: Download the supply-chain evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-supply-chain
+          path: supply-chain
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Assemble or verify the multi-arch tags
+        id: manifest
+        run: |
+          scripts/assemble-release-manifest.sh "$IMAGE" "$VERSION" \
+            platform/digests/linux-amd64 platform/digests/linux-arm64 digest
+
+      - name: Attest build provenance for the multi-arch index
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+      - name: Create or verify the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MANIFEST_DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          amd64_digest="$(cat platform/digests/linux-amd64)"
+          arm64_digest="$(cat platform/digests/linux-arm64)"
+          scripts/extract-release-notes.sh "$VERSION" "$RUNNER_TEMP/release-notes.md"
+
+          {
+            printf 'Image: %s\n' "$IMAGE"
+            printf 'Tag: %s\n' "$TAG"
+            printf 'Release revision: %s\n' "$REVISION"
+            printf 'Version tag: %s:%s\n' "$IMAGE" "$VERSION"
+            if [ "$PRERELEASE" != true ]; then
+              printf 'Minor tag: %s:%s\n' "$IMAGE" "${VERSION%.*}"
+              printf 'Convenience tag: %s:latest\n' "$IMAGE"
+            fi
+            printf 'Manifest digest: %s\n' "$MANIFEST_DIGEST"
+            printf 'linux/amd64 digest: %s\n' "$amd64_digest"
+            printf 'linux/arm64 digest: %s\n' "$arm64_digest"
+            printf '\nPull by immutable digest:\n'
+            printf 'docker pull %s@%s\n' "$IMAGE" "$MANIFEST_DIGEST"
+            printf '\nVerify the provenance and SBOM attestations:\n'
+            printf 'gh attestation verify oci://%s@%s --repo %s\n' "$IMAGE" "$MANIFEST_DIGEST" "$GITHUB_REPOSITORY"
+            printf 'gh attestation verify oci://%s@%s --repo %s --predicate-type https://spdx.dev/Document/v2.3\n' \
+              "$IMAGE" "$amd64_digest" "$GITHUB_REPOSITORY"
+          } >"$RUNNER_TEMP/image-release.txt"
+
+          # A re-run of a published release only checks that its record is unchanged.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            existing_dir="$(mktemp -d)"
+            gh release download "$TAG" --pattern image-release.txt --dir "$existing_dir"
+            cmp "$RUNNER_TEMP/image-release.txt" "$existing_dir/image-release.txt"
+            printf 'Existing release evidence matches this re-run.\n'
+            exit 0
+          fi
+
+          prerelease_flag=()
+          if [ "$PRERELEASE" = true ]; then prerelease_flag=(--prerelease); fi
+          mapfile -d '' evidence < <(find platform/release-evidence supply-chain -type f -print0 | sort -z)
+          gh release create "$TAG" \
+            --verify-tag \
+            --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            "${prerelease_flag[@]}" \
+            LICENSE THIRD_PARTY_LICENSES.html "$RUNNER_TEMP/image-release.txt" \
+            "${evidence[@]}"

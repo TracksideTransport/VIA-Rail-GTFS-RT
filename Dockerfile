@@ -67,6 +67,9 @@ LABEL org.opencontainers.image.title="via-rail-gtfs-rt" \
 
 COPY --from=builder /out/via-rail-gtfs-rt /via-rail-gtfs-rt
 COPY --from=builder --chown=65532:65532 /out/data /data
+# The service's license and the notices of the Rust crates compiled into the binary travel with
+# it. scripts/verify-release-image.sh checks both are byte-identical to the repository's copies.
+COPY LICENSE THIRD_PARTY_LICENSES.html /licenses/
 
 USER 65532:65532
 WORKDIR /

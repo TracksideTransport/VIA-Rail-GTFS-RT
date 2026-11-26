@@ -1,5 +1,6 @@
 # Build context exclusions. The image build needs only Cargo.toml, Cargo.lock, build.rs, proto/
-# and src/. Tests are not run in the image build, so tests/ is excluded too.
+# and src/, plus LICENSE and THIRD_PARTY_LICENSES.html (copied to /licenses). Tests are not run in
+# the image build, so tests/ is excluded too.
 .git
 .github
 .gitignore

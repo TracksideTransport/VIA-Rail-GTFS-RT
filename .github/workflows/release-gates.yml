@@ -1,0 +1,243 @@
+name: Release gates
+
+# The checks a release must pass, runnable before a tag exists so a failure costs a pull request
+# iteration rather than an immutable tag.
+#
+# release.yml calls this workflow (input release: true) on the exact commit it releases. Then it
+# runs:
+#   ci                     ci.yml: fmt, clippy -D warnings, build, tests, rustdoc, cargo deny,
+#                          cargo audit, release-control tests, actionlint
+#   feed-validation        validate-feeds.yml, golden feeds only (offline_only: true; the live
+#                          capture never runs from here)
+#   license-notice         THIRD_PARTY_LICENSES.html equals a fresh cargo-about regeneration
+#   supply-chain-evidence  cargo deny and cargo audit reports, plus an SPDX SBOM of Cargo.lock and
+#                          its Grype report, uploaded as the release-supply-chain artifact that
+#                          release.yml attaches to the GitHub Release
+# and skips image-gates, because release.yml builds, smoke-tests and scans the exact platform
+# images it publishes.
+#
+# On pull requests that touch the image inputs it runs license-notice and image-gates (ci.yml and
+# validate-feeds.yml already run on every pull request). The weekly run rescans the main image
+# and the lockfile against fresh vulnerability data so new advisories surface before release day.
+# A manual run does everything.
+#
+# image-gates builds linux/amd64 and linux/arm64 natively, checks the image contract
+# (scripts/verify-release-image.sh), runs scripts/smoke.sh against a LOCAL fake upstream (never
+# VIA Rail), writes an SPDX SBOM with syft, and fails on any Grype match
+# (scripts/release-vulnerability-policy.sh enforce).
+
+on:
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "build.rs"
+      - "proto/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "LICENSE"
+      - "THIRD_PARTY_LICENSES.html"
+      - "about.toml"
+      - "about.hbs"
+      - "scripts/smoke.sh"
+      - "scripts/verify-release-image.sh"
+      - "scripts/install-release-scanners.sh"
+      - "scripts/release-vulnerability-policy.sh"
+      - "scripts/generate-third-party-licenses.sh"
+      - ".github/workflows/release-gates.yml"
+  schedule:
+    # 08:41 UTC Mondays, off the hour to avoid the scheduler's busiest minutes.
+    - cron: "41 8 * * 1"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release:
+        description: Called by release.yml; run the source gates and skip the image gates.
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-gates-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: CI
+    if: inputs.release == true || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/ci.yml
+
+  feed-validation:
+    name: Feed validation
+    if: inputs.release == true || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/validate-feeds.yml
+    with:
+      offline_only: true
+
+  license-notice:
+    name: Third-party license notice
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The same cargo-about version that generated the committed file; another version may
+      # render it differently.
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-about@0.9.1
+
+      - name: Regenerate and compare THIRD_PARTY_LICENSES.html
+        run: |
+          scripts/generate-third-party-licenses.sh "$RUNNER_TEMP/THIRD_PARTY_LICENSES.html"
+          if ! cmp -s THIRD_PARTY_LICENSES.html "$RUNNER_TEMP/THIRD_PARTY_LICENSES.html"; then
+            diff -u THIRD_PARTY_LICENSES.html "$RUNNER_TEMP/THIRD_PARTY_LICENSES.html" | head -n 200 || true
+            echo "::error::THIRD_PARTY_LICENSES.html is stale; run scripts/generate-third-party-licenses.sh THIRD_PARTY_LICENSES.html"
+            exit 1
+          fi
+
+  supply-chain-evidence:
+    name: Supply-chain evidence
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny,cargo-audit
+
+      - name: Install checksum-pinned release scanners
+        run: |
+          scripts/install-release-scanners.sh "$RUNNER_TEMP/release-tools"
+          printf '%s\n' "$RUNNER_TEMP/release-tools" >>"$GITHUB_PATH"
+
+      # Each report is written in full before its gate decides, so a failing run still leaves
+      # the evidence. cargo deny writes its diagnostics to stderr.
+      - name: cargo deny (licenses, bans, sources, advisories)
+        run: |
+          mkdir -p supply-chain
+          status=0
+          cargo deny --locked check 2>supply-chain/cargo-deny.txt || status=$?
+          cargo deny --locked --format json check 2>supply-chain/cargo-deny.json || status=$?
+          cat supply-chain/cargo-deny.txt
+          exit "$status"
+
+      - name: cargo audit (RustSec)
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p supply-chain
+          status=0
+          cargo audit --json >supply-chain/cargo-audit.json || status=$?
+          cargo audit >supply-chain/cargo-audit.txt 2>&1 || status=$?
+          cat supply-chain/cargo-audit.txt
+          exit "$status"
+
+      # syft reads the resolved crates from Cargo.lock (dev and build dependencies included, so
+      # this is a superset of what the binary contains). Only the manifests are scanned.
+      - name: Cargo.lock SBOM and Grype report
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          mkdir -p supply-chain "$RUNNER_TEMP/lockfile"
+          cp Cargo.toml Cargo.lock "$RUNNER_TEMP/lockfile/"
+          syft scan "dir:$RUNNER_TEMP/lockfile" --source-name via-rail-gtfs-rt --source-version "$GITHUB_SHA" \
+            -o spdx-json=supply-chain/cargo-sbom.spdx.json
+          scripts/release-vulnerability-policy.sh validate-sbom supply-chain/cargo-sbom.spdx.json
+          grype sbom:supply-chain/cargo-sbom.spdx.json -o json >supply-chain/cargo-grype.json
+          scripts/release-vulnerability-policy.sh summarize supply-chain/cargo-grype.json supply-chain/cargo-grype.txt
+          {
+            printf '### Grype matches (Cargo.lock)\n\n```\n'
+            cat supply-chain/cargo-grype.txt
+            printf '```\n'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload supply-chain evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-supply-chain
+          path: supply-chain/
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: true
+
+      - name: Enforce zero Grype matches in Cargo.lock
+        run: scripts/release-vulnerability-policy.sh enforce supply-chain/cargo-grype.json
+
+  image-gates:
+    name: Image gates (linux/${{ matrix.arch }})
+    if: inputs.release != true
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      LOCAL_IMAGE: via-rail-gtfs-rt:release-gates
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No build cache: the scanned bytes are built from the checkout and the digest-pinned bases.
+      - name: Build the image
+        run: |
+          docker build --build-arg OCI_VERSION=dev --build-arg OCI_REVISION="$GITHUB_SHA" \
+            --tag "$LOCAL_IMAGE" .
+
+      - name: Verify the image contract
+        run: scripts/verify-release-image.sh "$LOCAL_IMAGE" dev "$GITHUB_SHA" "$ARCH"
+
+      # On Linux the container reaches the fake upstream through the docker bridge, so it must
+      # listen on all interfaces of this throwaway runner. It serves the committed fixtures only.
+      - name: Smoke-test the image (local fake upstream)
+        env:
+          SMOKE_UPSTREAM_BIND: 0.0.0.0
+        run: scripts/smoke.sh "$LOCAL_IMAGE"
+
+      - name: Install checksum-pinned release scanners
+        run: |
+          scripts/install-release-scanners.sh "$RUNNER_TEMP/release-tools"
+          printf '%s\n' "$RUNNER_TEMP/release-tools" >>"$GITHUB_PATH"
+
+      - name: Generate SBOM and Grype report
+        run: |
+          set -euo pipefail
+          mkdir -p release-gates
+          syft "$LOCAL_IMAGE" -o spdx-json=release-gates/sbom.spdx.json
+          scripts/release-vulnerability-policy.sh validate-sbom release-gates/sbom.spdx.json
+          grype "$LOCAL_IMAGE" -o json >release-gates/cves-grype.json
+          scripts/release-vulnerability-policy.sh summarize release-gates/cves-grype.json \
+            release-gates/cves-grype.txt
+          {
+            printf '### Grype matches (linux/%s)\n\n```\n' "$ARCH"
+            cat release-gates/cves-grype.txt
+            printf '```\n'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload gate evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-gates-linux-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: release-gates/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Enforce zero Grype matches
+        run: scripts/release-vulnerability-policy.sh enforce release-gates/cves-grype.json
