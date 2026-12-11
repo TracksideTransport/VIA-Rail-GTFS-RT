@@ -4,7 +4,7 @@ Instructions for coding agents working in this repository.
 
 ## Project
 
-VIA Rail GTFS-RT (AGPL-3.0-only) converts VIA Rail's tracker JSON and static GTFS into live GTFS-Realtime feeds: TripUpdates, VehiclePositions, and Alerts. It is a sibling of the author's [Amtrak GTFS-RT](https://github.com/sohampatwardhan/Amtrak-GTFS-RT) service and shares its production standards, but the converter is this repository's own code.
+VIA Rail GTFS-RT (AGPL-3.0-only) converts VIA Rail's tracker JSON and static GTFS into live GTFS-Realtime feeds: TripUpdates, VehiclePositions, and Alerts. It is a sibling of the author's [Amtrak GTFS-RT](https://github.com/TracksideTransport/Amtrak-GTFS-RT) service and shares its production standards, but the converter is this repository's own code.
 
 The design is `docs/superpowers/specs/2026-11-24-via-rail-gtfs-rt-design.md` and the implementation plan is `docs/superpowers/plans/2026-11-24-via-rail-gtfs-rt.md`. Read them before changing behavior.
 

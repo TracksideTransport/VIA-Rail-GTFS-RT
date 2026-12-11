@@ -34,7 +34,7 @@ expect() { [ "$2" = "$3" ] || fail "$1: expected '$3', got '$2'"; }
 # OCI labels.
 expect title "$(label org.opencontainers.image.title)" "via-rail-gtfs-rt"
 [ -n "$(label org.opencontainers.image.description)" ] || fail "description label is empty"
-expect source "$(label org.opencontainers.image.source)" "https://github.com/sohampatwardhan/VIA-Rail-GTFS-RT"
+expect source "$(label org.opencontainers.image.source)" "https://github.com/TracksideTransport/VIA-Rail-GTFS-RT"
 expect licenses "$(label org.opencontainers.image.licenses)" "AGPL-3.0-only"
 expect version "$(label org.opencontainers.image.version)" "$VERSION"
 expect revision "$(label org.opencontainers.image.revision)" "$REVISION"

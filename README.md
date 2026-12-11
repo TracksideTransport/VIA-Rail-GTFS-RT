@@ -4,7 +4,7 @@ VIA Rail GTFS-RT turns VIA Rail's public train tracker and static GTFS schedule 
 GTFS-Realtime feeds (TripUpdates, VehiclePositions, Alerts), served over HTTP together with the
 static GTFS they refer to. VIA Rail publishes no official GTFS-RT; this service is for transit
 apps and trip planners that want one. It is a sibling of
-[Amtrak GTFS-RT](https://github.com/sohampatwardhan/Amtrak-GTFS-RT) and follows the same
+[Amtrak GTFS-RT](https://github.com/TracksideTransport/Amtrak-GTFS-RT) and follows the same
 production approach (small Rust service, one container image, immutable feed generations), but
 the converter is this repository's own work, written from VIA Rail's public data and the GTFS and
 GTFS-Realtime specifications.
@@ -114,7 +114,7 @@ values. `RUST_LOG` sets the log filter (default `info`; logs go to stderr).
 | `VIA_READY_SECS` | `300` | `/readyz` returns `503` once the current generation is older than this, 1 to 31536000 seconds. |
 | `VIA_DRIFT_SECS` | `600` | A matched train whose scheduled times differ from the static schedule by more than this is counted as schedule drift (still published). 0 to 31536000 seconds. |
 | `VIA_KEEP_GENERATIONS` | `20` | Generations kept on disk; at least 2. |
-| `VIA_USER_AGENT` | `via-rail-gtfs-rt/<version> (+https://github.com/sohampatwardhan/VIA-Rail-GTFS-RT)` | Printable ASCII, at most 200 characters. Contains no personal details by default. |
+| `VIA_USER_AGENT` | `via-rail-gtfs-rt/<version> (+https://github.com/TracksideTransport/VIA-Rail-GTFS-RT)` | Printable ASCII, at most 200 characters. Contains no personal details by default. |
 
 The maximum for every duration is 365 days (31536000 seconds).
 

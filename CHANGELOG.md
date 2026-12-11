@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The release workflow pushed the image to `ghcr.io/sohampatwardhan/via-rail-gtfs-rt`, which the repository's
+  new owner cannot write to, so the `v0.1.0` release published nothing. It now publishes to
+  `ghcr.io/tracksidetransport/via-rail-gtfs-rt`, and the image source label, default `User-Agent`
+  and documentation name the `TracksideTransport` repository.
+
 ## [0.1.0] - 2026-11-25
 
 ### Added

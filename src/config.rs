@@ -70,7 +70,7 @@ const DEFAULT_STATIC_URL: &str = "https://www.viarail.ca/sites/all/files/gtfs/vi
 const DEFAULT_USER_AGENT: &str = concat!(
     "via-rail-gtfs-rt/",
     env!("CARGO_PKG_VERSION"),
-    " (+https://github.com/sohampatwardhan/VIA-Rail-GTFS-RT)"
+    " (+https://github.com/TracksideTransport/VIA-Rail-GTFS-RT)"
 );
 
 /// Politeness floor for the tracker poll period, in seconds.
@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(
             c.user_agent,
             format!(
-                "via-rail-gtfs-rt/{} (+https://github.com/sohampatwardhan/VIA-Rail-GTFS-RT)",
+                "via-rail-gtfs-rt/{} (+https://github.com/TracksideTransport/VIA-Rail-GTFS-RT)",
                 env!("CARGO_PKG_VERSION")
             )
         );

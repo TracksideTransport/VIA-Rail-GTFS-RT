@@ -59,7 +59,7 @@ ARG OCI_REVISION
 
 LABEL org.opencontainers.image.title="via-rail-gtfs-rt" \
       org.opencontainers.image.description="Live GTFS-Realtime feeds (TripUpdates, VehiclePositions, Alerts) for VIA Rail, built from VIA's public tracker JSON and static GTFS" \
-      org.opencontainers.image.source="https://github.com/sohampatwardhan/VIA-Rail-GTFS-RT" \
+      org.opencontainers.image.source="https://github.com/TracksideTransport/VIA-Rail-GTFS-RT" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \
       org.opencontainers.image.version="${OCI_VERSION}" \
       org.opencontainers.image.revision="${OCI_REVISION}" \

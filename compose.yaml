@@ -40,7 +40,7 @@ services:
       # VIA_READY_SECS: "300"        # /readyz is 503 once the current generation is older
       # VIA_DRIFT_SECS: "600"        # schedule drift that is counted and logged (0 is allowed)
       # VIA_KEEP_GENERATIONS: "20"   # generations kept on disk, at least 2
-      # VIA_USER_AGENT: "via-rail-gtfs-rt/<version> (+https://github.com/sohampatwardhan/VIA-Rail-GTFS-RT)"
+      # VIA_USER_AGENT: "via-rail-gtfs-rt/<version> (+https://github.com/TracksideTransport/VIA-Rail-GTFS-RT)"
       RUST_LOG: info
 
 volumes:
