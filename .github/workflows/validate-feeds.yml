@@ -126,14 +126,20 @@ jobs:
         run: |
           feeds="$RUNNER_TEMP/rt-feeds"
           mkdir -p "$feeds"
+          # The validator treats every file in its input directory as a successive iteration of
+          # one feed, so three different feeds with equal header timestamps raise E017. Run it
+          # once per feed, each in its own directory, and gather the results beside the feeds.
           for name in trip-updates vehicle-positions alerts; do
-            cp "tests/golden/$name.pb" "$feeds/$name.pb"
-            ts=$(python3 -I scripts/pb-header-timestamp.py "$feeds/$name.pb")
-            touch -d "@$ts" "$feeds/$name.pb"
+            one="$RUNNER_TEMP/rt-one/$name"
+            mkdir -p "$one"
+            cp "tests/golden/$name.pb" "$one/$name.pb"
+            ts=$(python3 -I scripts/pb-header-timestamp.py "$one/$name.pb")
+            touch -d "@$ts" "$one/$name.pb"
+            java -jar "$RUNNER_TEMP/gtfs-realtime-validator/validator.jar" \
+              -gtfs "$PWD/tests/fixtures/viarail.zip" \
+              -gtfsRealtimePath "$one"
+            cp "$one/$name.pb" "$one/$name.pb.results.json" "$feeds/"
           done
-          java -jar "$RUNNER_TEMP/gtfs-realtime-validator/validator.jar" \
-            -gtfs "$PWD/tests/fixtures/viarail.zip" \
-            -gtfsRealtimePath "$feeds"
 
       - name: Gate the GTFS-Realtime results
         run: python3 -I scripts/validator-gate.py gtfs-realtime-validator "$RUNNER_TEMP/rt-feeds" .github/validator-allowlist.json
@@ -265,10 +271,16 @@ jobs:
         run: |
           feeds="$RUNNER_TEMP/rt-feeds"
           mkdir -p "$feeds"
-          cp "$RUNNER_TEMP/live/trip-updates.pb" "$RUNNER_TEMP/live/vehicle-positions.pb" "$RUNNER_TEMP/live/alerts.pb" "$feeds/"
-          java -jar "$RUNNER_TEMP/gtfs-realtime-validator/validator.jar" \
-            -gtfs "$RUNNER_TEMP/live/static.zip" \
-            -gtfsRealtimePath "$feeds"
+          # One validator run per feed: see the golden step for why.
+          for name in trip-updates vehicle-positions alerts; do
+            one="$RUNNER_TEMP/rt-one/$name"
+            mkdir -p "$one"
+            cp "$RUNNER_TEMP/live/$name.pb" "$one/$name.pb"
+            java -jar "$RUNNER_TEMP/gtfs-realtime-validator/validator.jar" \
+              -gtfs "$RUNNER_TEMP/live/static.zip" \
+              -gtfsRealtimePath "$one"
+            cp "$one/$name.pb" "$one/$name.pb.results.json" "$feeds/"
+          done
 
       - name: Gate the GTFS-Realtime results
         run: python3 -I scripts/validator-gate.py gtfs-realtime-validator "$RUNNER_TEMP/rt-feeds" .github/validator-allowlist.json
