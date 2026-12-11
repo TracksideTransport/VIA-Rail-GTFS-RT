@@ -29,7 +29,10 @@ pub(super) fn entity(run: &Run<'_>, now: Timestamp) -> Option<FeedEntity> {
         .filter_map(|aligned| {
             let stop = run.train.stops.get(aligned.tracker_index)?;
             let arrival = arrival_event(stop).as_ref().and_then(stop_time_event);
-            let departure = stop.departure.as_ref().and_then(stop_time_event);
+            let departure = stop
+                .departure
+                .as_ref()
+                .and_then(|event| stop_time_event_not_before(event, arrival.as_ref()));
             if arrival.is_none() && departure.is_none() {
                 return None;
             }
@@ -85,6 +88,26 @@ fn stop_time_event(event: &StopEvent) -> Option<StopTimeEvent> {
         time: Some(estimated.as_second()),
         ..StopTimeEvent::default()
     })
+}
+
+/// Like [`stop_time_event`], but a departure estimate earlier than the same stop's arrival
+/// estimate is raised to the arrival time, because a train cannot leave before it arrives
+/// (GTFS-Realtime rule E025). The tracker's two estimates are computed independently and can
+/// disagree. The delay is still measured against the departure's own scheduled time.
+fn stop_time_event_not_before(
+    event: &StopEvent,
+    arrival: Option<&StopTimeEvent>,
+) -> Option<StopTimeEvent> {
+    let mut departure = stop_time_event(event)?;
+    if let (Some(time), Some(arrival_time)) = (departure.time, arrival.and_then(|a| a.time))
+        && time < arrival_time
+    {
+        departure.time = Some(arrival_time);
+        departure.delay = event
+            .scheduled
+            .and_then(|scheduled| i32::try_from(arrival_time - scheduled.as_second()).ok());
+    }
+    Some(departure)
 }
 
 /// Whether the last aligned stop's best known time (an estimate, else a scheduled time; the
@@ -165,6 +188,35 @@ mod tests {
                 ),
             ],
         )
+    }
+
+    #[test]
+    fn tu_departure_estimate_never_precedes_arrival_estimate() {
+        // The tracker estimates arrival (11:09) and departure (11:07) independently.
+        let t = train(
+            "1",
+            vec![stop(
+                "BBB",
+                Some(event(
+                    Some("2026-11-24T11:00:00-05:00"),
+                    Some("2026-11-24T11:09:00-05:00"),
+                )),
+                Some(event(
+                    Some("2026-11-24T11:02:00-05:00"),
+                    Some("2026-11-24T11:07:00-05:00"),
+                )),
+            )],
+        );
+        let tu = update(&t).unwrap();
+        let b = &tu.stop_time_update[0];
+        assert_eq!(
+            b.arrival.as_ref().unwrap().time,
+            Some(secs("2026-11-24T11:09:00-05:00"))
+        );
+        let departure = b.departure.as_ref().unwrap();
+        assert_eq!(departure.time, Some(secs("2026-11-24T11:09:00-05:00")));
+        // Measured against the departure's own schedule (11:02).
+        assert_eq!(departure.delay, Some(420));
     }
 
     #[test]
