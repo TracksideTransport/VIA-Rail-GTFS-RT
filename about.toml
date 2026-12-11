@@ -1,0 +1,29 @@
+# cargo-about configuration for THIRD_PARTY_LICENSES.html (regenerate with
+# scripts/generate-third-party-licenses.sh; the release gates fail if the committed file differs).
+# The accepted list is deny.toml's license allow list: a license is accepted here only after it has
+# been accepted there.
+accepted = [
+    "AGPL-3.0-only",
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# The release image is built for these two targets. Only crates compiled into the shipped binary
+# are listed: build scripts' dependencies (prost-build, protoc-bin-vendored) and dev-dependencies
+# are not distributed.
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# Crates whose packaged license files cargo-about cannot read on its own.
+workarounds = ["ring", "rustls"]

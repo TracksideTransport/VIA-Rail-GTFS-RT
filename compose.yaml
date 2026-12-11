@@ -1,0 +1,47 @@
+# Example Docker Compose service for VIA Rail GTFS-RT.
+#
+#   docker build -t via-rail-gtfs-rt:dev .
+#   docker compose up -d
+#   curl -fsS http://127.0.0.1:8080/readyz
+#
+# No secrets are involved: the service reads two public VIA Rail URLs and holds no credentials.
+services:
+  via-rail-gtfs-rt:
+    image: via-rail-gtfs-rt:dev
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # Published on the loopback interface only. To serve other machines, use "8080:8080" (all
+    # interfaces) or "<host-ip>:8080:8080", and put TLS and rate limiting in front of it.
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - via-data:/data
+    # Measured on the real fixtures (static zip ~1 MB, tracker ~0.3 MB): about 5-6 MiB steady state,
+    # sampled peak 6.4 MiB at a 5 s poll (linux/arm64). The fetch caps (8 MiB tracker + 32 MiB static)
+    # allow much more in theory and the peak at the caps has not been measured, so 128 MiB is a
+    # judgement, not a proven bound. An oversized or hostile upstream is OOM-killed and
+    # restarted; the store keeps the last good generation. Re-measure on live data before tightening.
+    mem_limit: 128m
+    pids_limit: 64
+    # Every variable with its default. Uncomment and edit to override. Durations are whole
+    # seconds. A variable that is set but empty is an error, so comment a line out instead of
+    # blanking it.
+    environment:
+      # VIA_BIND_ADDR: "0.0.0.0:8080"
+      # VIA_DATA_DIR: "/data"
+      # VIA_TRACKER_URL: "https://tsimobile.viarail.ca/data/allData.json"
+      # VIA_STATIC_URL: "https://www.viarail.ca/sites/all/files/gtfs/viarail.zip"
+      # VIA_POLL_SECS: "30"          # tracker poll period, at least 5
+      # VIA_STATIC_SECS: "21600"     # static GTFS refresh period
+      # VIA_STALE_SECS: "600"        # a train whose poll is older than this is dropped
+      # VIA_READY_SECS: "300"        # /readyz is 503 once the current generation is older
+      # VIA_DRIFT_SECS: "600"        # schedule drift that is counted and logged (0 is allowed)
+      # VIA_KEEP_GENERATIONS: "20"   # generations kept on disk, at least 2
+      # VIA_USER_AGENT: "via-rail-gtfs-rt/<version> (+https://github.com/sohampatwardhan/VIA-Rail-GTFS-RT)"
+      RUST_LOG: info
+
+volumes:
+  via-data:

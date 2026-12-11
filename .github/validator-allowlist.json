@@ -1,0 +1,5 @@
+{
+  "_comment": "Notice codes the validate-feeds workflow tolerates at ERROR severity. Every entry needs a written reason; an empty reason fails the gate. A validator error in this service's own output is a defect to fix, not to list here. Keys are validator-specific: gtfs-validator uses snake_case codes (e.g. foreign_key_violation); gtfs-realtime-validator uses rule ids (e.g. E011).",
+  "gtfs-validator": {},
+  "gtfs-realtime-validator": {}
+}
