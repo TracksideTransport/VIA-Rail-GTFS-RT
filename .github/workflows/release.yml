@@ -51,7 +51,7 @@ permissions:
   contents: read
 
 env:
-  IMAGE: ghcr.io/sohampatwardhan/via-rail-gtfs-rt
+  IMAGE: ghcr.io/tracksidetransport/via-rail-gtfs-rt
 
 jobs:
   context:
