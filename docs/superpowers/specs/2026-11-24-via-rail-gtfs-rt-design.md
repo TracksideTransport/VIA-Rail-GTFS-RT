@@ -124,6 +124,8 @@ tooling are ported from the Amtrak repo.
 - `arrival.time` and `departure.time` from `estimated` where present; `delay` is
   `estimated - scheduled` in seconds. The first stop has no arrival and the last has no
   departure, as in the tracker.
+- A `time` that is not strictly later than a time already published earlier on the trip is
+  omitted. `delay` stays, and no time is filled in. Those stops are counted.
 - Stops already passed keep their last estimate until the train arrives; a train with
   `arrived = true` is dropped after a short grace period.
 - If the tracker's `scheduled` times differ from the static schedule by more than a threshold,

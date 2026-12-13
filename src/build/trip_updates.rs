@@ -3,7 +3,8 @@
 //! Invariant: a stop time event is published only where the tracker has an estimate, and its
 //! `delay` is measured against the same event's scheduled time, never another event's. Events
 //! the tracker does not report (the origin's arrival, the terminus's departure) are not
-//! synthesized.
+//! synthesized. A `time` that is not strictly later than a time already published earlier on
+//! the trip is omitted; `delay` stays, and no time is invented.
 
 use jiff::{SignedDuration, Timestamp};
 
@@ -16,12 +17,17 @@ use crate::tracker::{StopEvent, TrackerStop};
 /// How long a train with `arrived` set keeps publishing after its last stop's time.
 pub const ARRIVED_GRACE: SignedDuration = SignedDuration::from_secs(10 * 60);
 
-/// The TripUpdate entity for `run`, or `None` if it has no stop with an estimate, or if the train
-/// has arrived and its last aligned stop's time is more than [`ARRIVED_GRACE`] before `now` (or
-/// that stop has no time at all, so the train cannot be shown to be inside the window).
-pub(super) fn entity(run: &Run<'_>, now: Timestamp) -> Option<FeedEntity> {
+/// The TripUpdate entity for `run`, and how many of its stops lost a `time` that did not
+/// increase along the trip.
+///
+/// The entity is `None` when `run` has no stop with an estimate, or when the train has arrived
+/// and its last aligned stop's time is more than [`ARRIVED_GRACE`] before `now` (or that stop has
+/// no time at all, so the train cannot be shown to be inside the window). The count is zero in
+/// those cases. The first stop that has an estimate keeps its time, so a trip that reached this
+/// pass still publishes.
+pub(super) fn entity(run: &Run<'_>, now: Timestamp) -> (Option<FeedEntity>, usize) {
     if run.train.arrived && !within_arrived_grace(run, now) {
-        return None;
+        return (None, 0);
     }
     let mut stop_time_update: Vec<StopTimeUpdate> = run
         .aligned
@@ -46,21 +52,94 @@ pub(super) fn entity(run: &Run<'_>, now: Timestamp) -> Option<FeedEntity> {
         })
         .collect();
     if stop_time_update.is_empty() {
-        return None;
+        return (None, 0);
     }
     stop_time_update.sort_by_key(|update| update.stop_sequence);
-    Some(FeedEntity {
-        id: format!("tu-{}", run.id_suffix()),
-        trip_update: Some(TripUpdate {
-            trip: TripDescriptor {
-                schedule_relationship: Some(ScheduleRelationship::Scheduled.into()),
-                ..run.trip_descriptor()
-            },
-            stop_time_update,
-            ..TripUpdate::default()
+    let non_monotonic_stops = drop_non_monotonic_times(&mut stop_time_update);
+    (
+        Some(FeedEntity {
+            id: format!("tu-{}", run.id_suffix()),
+            trip_update: Some(TripUpdate {
+                trip: TripDescriptor {
+                    schedule_relationship: Some(ScheduleRelationship::Scheduled.into()),
+                    ..run.trip_descriptor()
+                },
+                stop_time_update,
+                ..TripUpdate::default()
+            }),
+            ..FeedEntity::default()
         }),
-        ..FeedEntity::default()
-    })
+        non_monotonic_stops,
+    )
+}
+
+/// Omits `time` values that do not strictly increase in stop order.
+///
+/// The tracker's estimates are not always monotonic: it projects one delay forward and leaves it
+/// in place after the train recovers time, and it sometimes copies the scheduled time into
+/// `estimated`. Validator rule E022 compares each arrival and departure `time` with the last
+/// earlier stop that still has that kind of time, and an equal time fails as well. Both events
+/// at one stop are judged against the times already kept for earlier stops, so a zero dwell
+/// (arrival equal to departure) is kept. A time is never filled in. An event left with neither
+/// `time` nor `delay` is removed (E044), and a stop left with neither event is removed (E043).
+///
+/// Returns how many stops lost at least one `time`.
+fn drop_non_monotonic_times(updates: &mut Vec<StopTimeUpdate>) -> usize {
+    let mut latest: Option<i64> = None;
+    let mut dropped_stops = 0;
+    updates.retain_mut(|update| {
+        let lost_arrival = clear_time_unless_after(update.arrival.as_mut(), latest);
+        let lost_departure = clear_time_unless_after(update.departure.as_mut(), latest);
+        if lost_arrival || lost_departure {
+            dropped_stops += 1;
+        }
+        if update.arrival.as_ref().is_some_and(event_has_no_prediction) {
+            update.arrival = None;
+        }
+        if update
+            .departure
+            .as_ref()
+            .is_some_and(event_has_no_prediction)
+        {
+            update.departure = None;
+        }
+        if let Some(time) = published_time(update) {
+            latest = Some(time);
+        }
+        update.arrival.is_some() || update.departure.is_some()
+    });
+    dropped_stops
+}
+
+/// Clears `event.time` when it is not strictly later than `latest`. Returns whether it did.
+fn clear_time_unless_after(event: Option<&mut StopTimeEvent>, latest: Option<i64>) -> bool {
+    let (Some(event), Some(latest)) = (event, latest) else {
+        return false;
+    };
+    let Some(time) = event.time else {
+        return false;
+    };
+    if time > latest {
+        return false;
+    }
+    event.time = None;
+    true
+}
+
+/// Whether the event carries neither a `time` nor a `delay`.
+fn event_has_no_prediction(event: &StopTimeEvent) -> bool {
+    event.time.is_none() && event.delay.is_none()
+}
+
+/// The later of the times this stop still publishes.
+fn published_time(update: &StopTimeUpdate) -> Option<i64> {
+    [
+        update.arrival.as_ref().and_then(|event| event.time),
+        update.departure.as_ref().and_then(|event| event.time),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
 }
 
 /// The tracker's arrival at `stop`: its `arrival` object, or, for a stop that has neither an
@@ -137,6 +216,7 @@ mod tests {
     use super::*;
     use crate::gtfs_rt::trip_descriptor::ScheduleRelationship;
     use crate::gtfs_rt::trip_update::{StopTimeEvent, StopTimeUpdate};
+    use crate::static_feed::{StopTime, Trip};
     use crate::tracker::Train;
 
     const NOW: &str = "2026-11-24T15:30:00Z";
@@ -144,10 +224,16 @@ mod tests {
     fn update(train: &Train) -> Option<TripUpdate> {
         let trip = trip();
         let run = run(train, &trip, ts(NOW));
-        entity(&run, ts(NOW)).map(|e| {
+        let (entity, _) = entity(&run, ts(NOW));
+        entity.map(|e| {
             assert_eq!(e.id, "tu-T1-20261124");
             e.trip_update.unwrap()
         })
+    }
+
+    fn update_counted(train: &Train) -> (TripUpdate, usize) {
+        let trip = trip();
+        update_on(train, &trip)
     }
 
     fn secs(s: &str) -> i64 {
@@ -217,6 +303,316 @@ mod tests {
         assert_eq!(departure.time, Some(secs("2026-11-24T11:09:00-05:00")));
         // Measured against the departure's own schedule (11:02).
         assert_eq!(departure.delay, Some(420));
+    }
+
+    /// `trip()` has three calls. A longer train needs one call per tracker stop.
+    fn trip_with_stops(n: u32) -> Trip {
+        let mut built = trip();
+        built.stop_times = (0..n)
+            .map(|i| StopTime {
+                stop_id: char::from(b'A' + u8::try_from(i).unwrap()).to_string(),
+                stop_sequence: i + 1,
+                arrival_secs: None,
+                departure_secs: None,
+            })
+            .collect();
+        built
+    }
+
+    fn update_on(train: &Train, trip: &Trip) -> (TripUpdate, usize) {
+        let run = run(train, trip, ts(NOW));
+        let (entity, dropped) = entity(&run, ts(NOW));
+        let entity = entity.expect("trip update");
+        assert_eq!(entity.id, "tu-T1-20261124");
+        (entity.trip_update.unwrap(), dropped)
+    }
+
+    /// Arrival and departure at one stop, both at `estimated`, scheduled so `delay` is exact.
+    fn call(code: &str, scheduled: &str, estimated: &str) -> crate::tracker::TrackerStop {
+        stop(
+            code,
+            Some(event(Some(scheduled), Some(estimated))),
+            Some(event(Some(scheduled), Some(estimated))),
+        )
+    }
+
+    #[test]
+    fn tu_backwards_estimate_drops_time_and_keeps_delay() {
+        // Train 692 on 2026-12-10, the capture behind E022: Thicket Portage was projected
+        // 15,196 s late, and Hockin (and Odhill, still before that projection) were not revised.
+        let trip = trip_with_stops(5);
+        let train = train(
+            "692",
+            vec![
+                stop(
+                    "THO",
+                    None,
+                    Some(event(
+                        Some("2026-12-11T14:00:00-05:00"),
+                        Some("2026-12-11T13:51:27-05:00"),
+                    )),
+                ),
+                call(
+                    "THP",
+                    "2026-12-11T16:22:00-05:00",
+                    "2026-12-11T20:35:16-05:00",
+                ),
+                call(
+                    "HOC",
+                    "2026-12-11T16:37:00-05:00",
+                    "2026-12-11T19:37:14-05:00",
+                ),
+                call(
+                    "ODH",
+                    "2026-12-11T17:21:00-05:00",
+                    "2026-12-11T20:15:31-05:00",
+                ),
+                stop(
+                    "WIN",
+                    Some(event(
+                        Some("2026-12-11T18:00:00-05:00"),
+                        Some("2026-12-11T21:00:00-05:00"),
+                    )),
+                    None,
+                ),
+            ],
+        );
+        let (tu, dropped) = update_on(&train, &trip);
+        assert_eq!(dropped, 2);
+        let thicket = &tu.stop_time_update[1];
+        assert_eq!(
+            thicket.arrival.as_ref().unwrap().time,
+            Some(secs("2026-12-11T20:35:16-05:00"))
+        );
+        assert_eq!(thicket.arrival.as_ref().unwrap().delay, Some(15_196));
+        // Hockin is 58 min 2 s earlier than Thicket. The stop stays; the times do not.
+        let hockin = &tu.stop_time_update[2];
+        assert_eq!(hockin.stop_sequence, Some(3));
+        assert_eq!(hockin.stop_id.as_deref(), Some("C"));
+        assert_eq!(
+            hockin.arrival,
+            Some(StopTimeEvent {
+                delay: Some(10_814),
+                ..StopTimeEvent::default()
+            })
+        );
+        assert_eq!(
+            hockin.departure,
+            Some(StopTimeEvent {
+                delay: Some(10_814),
+                ..StopTimeEvent::default()
+            })
+        );
+        // Odhill is later than Hockin but still earlier than the last time we published.
+        let odhill = &tu.stop_time_update[3];
+        assert_eq!(odhill.arrival.as_ref().unwrap().time, None);
+        assert_eq!(odhill.arrival.as_ref().unwrap().delay, Some(10_471));
+        assert_eq!(odhill.departure.as_ref().unwrap().time, None);
+        // The next estimate that does increase is published as-is.
+        let winnipeg = &tu.stop_time_update[4];
+        assert_eq!(
+            winnipeg.arrival.as_ref().unwrap().time,
+            Some(secs("2026-12-11T21:00:00-05:00"))
+        );
+        assert_eq!(winnipeg.arrival.as_ref().unwrap().delay, Some(10_800));
+    }
+
+    #[test]
+    fn tu_equal_stop_time_drops_time_and_keeps_delay() {
+        // E022 also fires when a time is equal to the previous stop, not only when it is earlier.
+        let train = train(
+            "1",
+            vec![
+                stop(
+                    "AAA",
+                    None,
+                    Some(event(
+                        Some("2026-11-24T10:00:00-05:00"),
+                        Some("2026-11-24T10:05:00-05:00"),
+                    )),
+                ),
+                call(
+                    "BBB",
+                    "2026-11-24T11:00:00-05:00",
+                    "2026-11-24T10:05:00-05:00",
+                ),
+                stop(
+                    "CCC",
+                    Some(event(
+                        Some("2026-11-24T12:00:00-05:00"),
+                        Some("2026-11-24T12:10:00-05:00"),
+                    )),
+                    None,
+                ),
+            ],
+        );
+        let (tu, dropped) = update_counted(&train);
+        assert_eq!(dropped, 1);
+        assert_eq!(
+            tu.stop_time_update[0].departure.as_ref().unwrap().time,
+            Some(secs("2026-11-24T10:05:00-05:00"))
+        );
+        let b = &tu.stop_time_update[1];
+        assert_eq!(b.stop_id.as_deref(), Some("B"));
+        assert_eq!(b.stop_sequence, Some(2));
+        let delay_only = StopTimeEvent {
+            delay: Some(-(55 * 60)),
+            ..StopTimeEvent::default()
+        };
+        assert_eq!(b.arrival, Some(delay_only));
+        assert_eq!(b.departure, Some(delay_only));
+        assert_eq!(
+            tu.stop_time_update[2].arrival.as_ref().unwrap().time,
+            Some(secs("2026-11-24T12:10:00-05:00"))
+        );
+    }
+
+    #[test]
+    fn tu_scheduled_time_in_estimated_drops_the_following_stop_time() {
+        // The tracker sometimes copies the scheduled time into `estimated` (delay 0). That
+        // placeholder can sit later than the next stop's real estimate. The following stop
+        // loses its time; the placeholder is not rewritten.
+        let train = train(
+            "185",
+            vec![
+                stop(
+                    "POG",
+                    None,
+                    Some(event(
+                        Some("2026-12-12T10:25:02-05:00"),
+                        Some("2026-12-12T10:25:02-05:00"),
+                    )),
+                ),
+                stop(
+                    "SHE",
+                    Some(event(
+                        Some("2026-12-12T10:15:00-05:00"),
+                        Some("2026-12-12T10:20:20-05:00"),
+                    )),
+                    None,
+                ),
+            ],
+        );
+        let (tu, dropped) = update_counted(&train);
+        assert_eq!(dropped, 1);
+        let pogamasing = &tu.stop_time_update[0];
+        assert_eq!(
+            pogamasing.departure.as_ref().unwrap().time,
+            Some(secs("2026-12-12T10:25:02-05:00"))
+        );
+        assert_eq!(pogamasing.departure.as_ref().unwrap().delay, Some(0));
+        assert_eq!(
+            tu.stop_time_update[1].arrival,
+            Some(StopTimeEvent {
+                delay: Some(320),
+                ..StopTimeEvent::default()
+            })
+        );
+        assert_eq!(tu.stop_time_update[1].stop_id.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn tu_equal_arrival_and_departure_at_one_stop_are_kept() {
+        // A zero dwell is not E022. E022 compares a stop with the previous stop, and E025
+        // allows arrival and departure at the same stop to be equal.
+        let train = train(
+            "1",
+            vec![
+                stop(
+                    "AAA",
+                    None,
+                    Some(event(
+                        Some("2026-11-24T10:00:00-05:00"),
+                        Some("2026-11-24T10:00:00-05:00"),
+                    )),
+                ),
+                call(
+                    "BBB",
+                    "2026-11-24T11:00:00-05:00",
+                    "2026-11-24T11:05:00-05:00",
+                ),
+            ],
+        );
+        let (tu, dropped) = update_counted(&train);
+        assert_eq!(dropped, 0);
+        let b = &tu.stop_time_update[1];
+        let at = Some(secs("2026-11-24T11:05:00-05:00"));
+        assert_eq!(b.arrival.as_ref().unwrap().time, at);
+        assert_eq!(b.departure.as_ref().unwrap().time, at);
+        assert_eq!(b.arrival.as_ref().unwrap().delay, Some(300));
+        assert_eq!(b.departure.as_ref().unwrap().delay, Some(300));
+    }
+
+    #[test]
+    fn tu_only_the_non_increasing_event_loses_its_time() {
+        // Arrival is before the previous stop; departure is after it. E025 does not apply
+        // (the departure is already later than the arrival). Only the arrival time is dropped.
+        let train = train(
+            "1",
+            vec![
+                stop(
+                    "AAA",
+                    None,
+                    Some(event(
+                        Some("2026-11-24T10:00:00-05:00"),
+                        Some("2026-11-24T12:00:00-05:00"),
+                    )),
+                ),
+                stop(
+                    "BBB",
+                    Some(event(
+                        Some("2026-11-24T11:00:00-05:00"),
+                        Some("2026-11-24T11:30:00-05:00"),
+                    )),
+                    Some(event(
+                        Some("2026-11-24T11:02:00-05:00"),
+                        Some("2026-11-24T12:30:00-05:00"),
+                    )),
+                ),
+            ],
+        );
+        let (tu, dropped) = update_counted(&train);
+        assert_eq!(dropped, 1);
+        let b = &tu.stop_time_update[1];
+        assert_eq!(b.arrival.as_ref().unwrap().time, None);
+        assert_eq!(b.arrival.as_ref().unwrap().delay, Some(1_800));
+        assert_eq!(
+            b.departure.as_ref().unwrap().time,
+            Some(secs("2026-11-24T12:30:00-05:00"))
+        );
+        assert_eq!(b.departure.as_ref().unwrap().delay, Some(5_280));
+    }
+
+    #[test]
+    fn tu_backwards_time_without_a_delay_is_omitted() {
+        // Nothing remains to publish: an event needs a delay or a time (E044), and a stop
+        // needs an arrival or a departure (E043). The stop is left out rather than given a time.
+        let train = train(
+            "1",
+            vec![
+                stop(
+                    "AAA",
+                    None,
+                    Some(event(
+                        Some("2026-11-24T10:00:00-05:00"),
+                        Some("2026-11-24T10:05:00-05:00"),
+                    )),
+                ),
+                stop(
+                    "BBB",
+                    Some(event(None, Some("2026-11-24T10:04:00-05:00"))),
+                    None,
+                ),
+            ],
+        );
+        let (tu, dropped) = update_counted(&train);
+        assert_eq!(dropped, 1);
+        assert_eq!(tu.stop_time_update.len(), 1);
+        assert_eq!(tu.stop_time_update[0].stop_id.as_deref(), Some("A"));
+        assert_eq!(
+            tu.stop_time_update[0].departure.as_ref().unwrap().time,
+            Some(secs("2026-11-24T10:05:00-05:00"))
+        );
     }
 
     #[test]

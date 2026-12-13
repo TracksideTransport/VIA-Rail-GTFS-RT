@@ -55,6 +55,9 @@ pub struct Counters {
     /// Matched trains with at least one tracker scheduled time further than
     /// [`BuildParams::drift_threshold`] from the static schedule (still published).
     pub schedule_drift: usize,
+    /// Stops whose arrival or departure `time` was not strictly later than a time already
+    /// published earlier on the same trip. The `time` is omitted and `delay` is kept.
+    pub non_monotonic_stops: usize,
 }
 
 /// The three encoded `FeedMessage`s of one build. Each header has `gtfs_realtime_version`
@@ -134,10 +137,16 @@ pub fn build_bundle(
         runs.push(run);
     }
 
+    let mut non_monotonic_stops = 0;
     let trip_updates = runs
         .iter()
-        .filter_map(|run| trip_updates::entity(run, p.now))
+        .filter_map(|run| {
+            let (entity, dropped) = trip_updates::entity(run, p.now);
+            non_monotonic_stops += dropped;
+            entity
+        })
         .collect();
+    counters.non_monotonic_stops = non_monotonic_stops;
     let vehicle_positions = runs.iter().filter_map(vehicle_positions::entity).collect();
     let bundle = FeedBundle {
         trip_updates: encode(p.now, trip_updates),
@@ -695,5 +704,25 @@ mod tests {
         departure.scheduled = Some(ts("2026-11-24T10:05:00-05:00"));
         let (_, counters) = build_bundle(&feed(), &snapshot(vec![close]), &p);
         assert_eq!(counters.schedule_drift, 0);
+    }
+
+    #[test]
+    fn non_monotonic_stop_times_are_counted() {
+        let p = params();
+        let (_, counters) = build_bundle(&feed(), &snapshot(vec![train_10()]), &p);
+        assert_eq!(counters.non_monotonic_stops, 0);
+        let mut backwards = train_10();
+        // C arrives before B departs. The stop stays, with its delay and without a time.
+        backwards.stops[2].arrival.as_mut().unwrap().estimated =
+            Some(ts("2026-11-24T11:01:00-05:00"));
+        let (bundle, counters) = build_bundle(&feed(), &snapshot(vec![backwards]), &p);
+        assert_eq!((counters.matched, counters.non_monotonic_stops), (1, 1));
+        let tu = decode(&bundle.trip_updates);
+        let stops = &tu.entity[0].trip_update.as_ref().unwrap().stop_time_update;
+        assert_eq!(stops.len(), 3);
+        let c = &stops[2];
+        assert_eq!(c.stop_id.as_deref(), Some("C"));
+        assert_eq!(c.arrival.as_ref().unwrap().time, None);
+        assert_eq!(c.arrival.as_ref().unwrap().delay, Some(-3_540));
     }
 }

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- TripUpdates no longer publish a `stop_time_update` `time` that does not increase along the
+  trip. VIA's tracker sometimes reports an estimate earlier than the previous stop, or equal to
+  it: a delay projected forward and left in place after the train recovers time, or the scheduled
+  time copied into `estimated`. The stop stays, with its `delay`, and the generation log counts
+  these stops as `non_monotonic_stops`. This removes validator error `E022` from the service's
+  own output.
 - The release workflow pushed the image to `ghcr.io/sohampatwardhan/via-rail-gtfs-rt`, which the repository's
   new owner cannot write to, so the `v0.1.0` release published nothing. It now publishes to
   `ghcr.io/tracksidetransport/via-rail-gtfs-rt`, and the image source label, default `User-Agent`
