@@ -194,6 +194,7 @@ fn log_poll(outcome: &PollOutcome, elapsed: Duration) -> bool {
                 stale = c.stale,
                 unresolved_stops = c.unresolved_stops,
                 schedule_drift = c.schedule_drift,
+                non_monotonic_stops = c.non_monotonic_stops,
                 trip_updates = p.entities.trip_updates,
                 vehicle_positions = p.entities.vehicle_positions,
                 alerts = p.entities.alerts,

@@ -63,6 +63,7 @@ fn fixture_bundle_decodes_and_counts() {
             unresolved_stops: 3,
             stale: 2,
             schedule_drift: 1,
+            non_monotonic_stops: 0,
         }
     );
 

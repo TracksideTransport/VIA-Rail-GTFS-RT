@@ -154,14 +154,17 @@ train:
 
 A train is never guessed onto a trip. Each poll logs counters: `matched`, `no_candidate` (the
 number is not in the static feed), `inactive` (the trip does not run that day), `ambiguous`,
-`stale` (poll older than `VIA_STALE_SECS`), `unresolved_stops`, and `schedule_drift`.
+`stale` (poll older than `VIA_STALE_SECS`), `unresolved_stops`, `schedule_drift`, and
+`non_monotonic_stops` (a stop whose time did not increase along the trip).
 
 What is published for a matched train:
 
 - TripUpdates: `arrival` and `departure` times from the tracker's estimates, and `delay` in
   seconds measured against the tracker's scheduled time for the same event. The origin has no
-  arrival and the terminus no departure, as in the tracker. A train that has arrived is dropped
-  ten minutes after its last stop.
+  arrival and the terminus no departure, as in the tracker. A time that is not strictly later
+  than a time already published earlier on the trip is omitted and the delay is kept, so a
+  backwards tracker estimate is not published as a clock time. A train that has arrived is
+  dropped ten minutes after its last stop.
 - VehiclePositions: only for trains with a position. A train that has not yet departed has none
   and gets trip updates only. `vehicle.id` is `{number}-{YYYYMMDD}` (the service date) and
   `vehicle.label` is the train number, so two live runs of one number stay distinct. Speed is
