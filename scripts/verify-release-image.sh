@@ -48,7 +48,8 @@ expect user "$(inspect '{{.Config.User}}')" "65532:65532"
 expect entrypoint "$(inspect '{{json .Config.Entrypoint}}')" '["/via-rail-gtfs-rt"]'
 expect cmd "$(inspect '{{json .Config.Cmd}}')" 'null'
 expect ports "$(inspect '{{json .Config.ExposedPorts}}')" '{"8080/tcp":{}}'
-expect volumes "$(inspect '{{json .Config.Volumes}}')" '{"/data":{}}'
+# No VOLUME: some platforms reject it. Callers mount /data themselves.
+expect volumes "$(inspect '{{json .Config.Volumes}}')" 'null'
 
 # Files: the binary is static, and the notices copied from this repository are byte-identical.
 docker create --name "$CONTAINER" "$IMAGE" >/dev/null
