@@ -73,7 +73,9 @@ COPY LICENSE THIRD_PARTY_LICENSES.html /licenses/
 
 USER 65532:65532
 WORKDIR /
-VOLUME /data
+# No VOLUME instruction: some platforms (Railway) refuse to build a Dockerfile that has one. Mount a
+# volume on /data yourself. A new named volume starts with the empty, 65532-owned /data from this
+# image; with a read-only root file system and no mount, the service cannot write generations.
 EXPOSE 8080
 
 # No HEALTHCHECK: the image has no shell or curl. Orchestrators should probe GET /readyz.

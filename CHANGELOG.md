@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The `Dockerfile` no longer has `VOLUME /data`. Railway, for one, refused to build any Dockerfile with a
+  `VOLUME` instruction. `/data` is still in the image, empty and owned by the service user. Mount a volume on it
+  yourself, as the README, `compose.yaml` and the smoke test already do.
 - The release workflow pushed the image to `ghcr.io/sohampatwardhan/via-rail-gtfs-rt`, which the repository's
   new owner cannot write to, so the `v0.1.0` release published nothing. It now publishes to
   `ghcr.io/tracksidetransport/via-rail-gtfs-rt`, and the image source label, default `User-Agent`

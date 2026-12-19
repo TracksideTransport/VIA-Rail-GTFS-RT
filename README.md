@@ -83,6 +83,10 @@ Decode a feed with any `protoc` and the schema in `proto/`:
 protoc --proto_path=proto --decode=transit_realtime.FeedMessage proto/gtfs-realtime.proto < trip-updates.pb
 ```
 
+The image does not declare a `VOLUME`, so always mount one on `/data` (`-v via-data:/data` above). A
+new named volume starts with the image's empty `/data`, owned by the service user. With
+`--read-only` and no mount, the service cannot write a generation.
+
 `compose.yaml` is an example with the same hardening, a named volume, a memory limit, and every
 variable listed. Build options: `--build-arg OCI_VERSION=...` and `--build-arg OCI_REVISION=...`
 set the image's version and revision labels.
@@ -222,8 +226,8 @@ current fixtures (mostly the static zip), and `VIA_KEEP_GENERATIONS` of them are
 ## Security notes
 
 - The container runs as uid and gid 65532, not root, and runs with a read-only root file system
-  and no Linux capabilities (`compose.yaml` and the smoke test do both). Only `/data` is
-  writable.
+  and no Linux capabilities (`compose.yaml` and the smoke test do both). Only `/data`, a mounted
+  volume, is writable.
 - The image holds only a static binary. It has no shell, package manager or CA bundle.
 - There are no secrets: no credentials, tokens or keys are read or needed.
 - Generations are written whole and never modified. The HTTP API is read-only and accepts only
